@@ -262,6 +262,7 @@ export default function StatsPage({
                   <span>0</span>
                 </div>
                 <div className={styles.barChart}>
+                  <div className={styles.gridLines} />
                 {bars.map((bar) => (
                   <div key={bar.label} className={styles.barColumn}>
                     <div className={styles.barTrack}>

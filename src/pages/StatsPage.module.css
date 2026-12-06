@@ -154,18 +154,32 @@
 }
 
 .barChart {
+  position: relative;
   display: flex;
   align-items: flex-end;
   gap: 6px;
   height: 100%;
   flex: 1 1 auto;
   min-width: 0;
-  /* 纵轴网格线：底部 / 中点 / 顶部 */
-  background-image: repeating-linear-gradient(
-    to top,
-    var(--border) 0 1px,
-    transparent 1px 70px
-  );
+}
+
+/* 网格线覆盖层：画在柱子上方（半透明、跟随主题、不拦截鼠标） */
+.gridLines {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  color: var(--text);
+  opacity: 0.14;
+  background-image:
+    linear-gradient(to top, currentColor 1px, transparent 1px),
+    linear-gradient(
+      to top,
+      transparent calc(50% - 0.5px),
+      currentColor calc(50% - 0.5px),
+      currentColor calc(50% + 0.5px),
+      transparent calc(50% + 0.5px)
+    ),
+    linear-gradient(to top, transparent calc(100% - 1px), currentColor calc(100% - 1px));
 }
 
 .barColumn {
