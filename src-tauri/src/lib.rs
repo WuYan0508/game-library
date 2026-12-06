@@ -190,6 +190,9 @@ pub fn run() {
             commands::sessions::launch_game,
             commands::sessions::get_active_sessions,
             commands::sessions::stop_tracking,
+            commands::sessions::add_manual_session,
+            commands::sessions::update_session_duration,
+            commands::sessions::delete_session,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

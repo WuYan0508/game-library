@@ -5,6 +5,7 @@ use tauri::State;
 
 use crate::database::Db;
 use crate::database::games;
+use crate::database::session_edit;
 use crate::error::AppResult;
 use crate::tracker::session::{ActiveSessionDto, SessionEnded, SessionManager, SessionStarted};
 
@@ -54,4 +55,34 @@ pub fn stop_tracking(
         stopped: session.is_some(),
         session,
     })
+}
+
+/// 手动补记一次游玩（ADR-25/26）。
+#[tauri::command]
+pub fn add_manual_session(
+    db: State<'_, Db>,
+    game_id: String,
+    started_at: String,
+    duration_seconds: i64,
+) -> AppResult<session_edit::GameSessionDto> {
+    db.with_tx(|tx| session_edit::add_manual(tx, &game_id, &started_at, duration_seconds))
+}
+
+/// 改写会话时长（ADR-26）。
+#[tauri::command]
+pub fn update_session_duration(
+    db: State<'_, Db>,
+    session_id: String,
+    duration_seconds: i64,
+) -> AppResult<session_edit::GameSessionDto> {
+    db.with_tx(|tx| session_edit::update_duration(tx, &session_id, duration_seconds))
+}
+
+/// 删除会话并回写累计值（ADR-26）。
+#[tauri::command]
+pub fn delete_session(
+    db: State<'_, Db>,
+    session_id: String,
+) -> AppResult<session_edit::DeleteSessionResult> {
+    db.with_tx(|tx| session_edit::delete_session(tx, &session_id))
 }

@@ -4,12 +4,19 @@
 //! - 唯一部分索引 `idx_sessions_single_running` 保证**同一游戏同时只有一个 running 会话**；
 //! - 结算语句带 `status = 'running'` 条件，因此**天然幂等** —— 重复调用只会成功一次。
 
+use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
 
 use crate::error::{AppError, AppResult};
 
 use super::games::now_utc;
 use super::models::PlaySession;
+
+/// 手动补记的时长下限（1 分钟）。
+const MANUAL_DURATION_MIN: i64 = 60;
+/// 手动补记的时长上限（24 小时）。
+const MANUAL_DURATION_MAX: i64 = 86_400;
 
 /// SQLITE_CONSTRAINT_UNIQUE
 const SQLITE_CONSTRAINT_UNIQUE: i32 = 2067;

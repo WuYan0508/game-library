@@ -5,6 +5,7 @@
 
 pub mod games;
 pub mod models;
+pub mod session_edit;
 pub mod sessions;
 pub mod stats;
 
