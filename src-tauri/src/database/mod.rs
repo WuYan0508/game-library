@@ -102,7 +102,23 @@ fn migrations() -> Migrations<'static> {
     ])
 }
 
+/// 当前迁移集对应的 schema 版本（每新增一个迁移文件必须同步 +1）。
+const CURRENT_SCHEMA_VERSION: i32 = 3;
+
 fn run_migrations(conn: &mut Connection) -> AppResult<()> {
+    // 前向兼容防护：库比程序新（旧版程序打开被新版迁移过的库）时，
+    // rusqlite_migration 会报 DatabaseTooFarAhead 且发生在日志初始化前 —— 无声打不开。
+    // 这里提前检测并给出明确错误（写日志），让问题可诊断。
+    let current: i32 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|err| AppError::database("读取数据库结构版本失败").with_detail(err.to_string()))?;
+    if current > CURRENT_SCHEMA_VERSION {
+        let message = format!(
+            "数据库由更高版本的游戏库创建（数据结构 v{current} > 当前程序支持 v{CURRENT_SCHEMA_VERSION}），请先升级游戏库再打开"
+        );
+        log::error!("数据库结构比程序新：{message}");
+        return Err(AppError::database(message));
+    }
     migrations()
         .to_latest(conn)
         .map_err(|err| AppError::database("数据库结构升级失败").with_detail(err.to_string()))
