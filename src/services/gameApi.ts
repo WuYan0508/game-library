@@ -23,6 +23,12 @@ import type {
 } from "../types/session";
 import type { AppError, AppDataPath, AppInfo } from "../types/system";
 import type { PlayStats, StatsRange } from "../types/stats";
+import type {
+  DeleteSessionResult,
+  ManualSessionInput,
+  SessionListItem,
+  SessionPage,
+} from "../types/session";
 
 /** 后端结构化错误的类型守卫。invoke 失败时 reject 的是 `{ code, message }` 普通对象。 */
 export function isAppError(value: unknown): value is AppError {
@@ -141,6 +147,35 @@ export const gameApi = {
       gameId,
       sourcePath,
     });
+  },
+
+  /** 时间线 / 单游戏明细共用的分页查询（游标分页）。 */
+  listSessions(query: {
+    range: StatsRange;
+    gameId?: string;
+    before?: string;
+    limit?: number;
+  }): Promise<SessionPage> {
+    return invoke<SessionPage>("list_sessions", {
+      range: query.range,
+      gameId: query.gameId ?? null,
+      before: query.before ?? null,
+      limit: query.limit ?? null,
+    });
+  },
+
+  /** 手动补记一次游玩。 */
+  addManualSession(input: ManualSessionInput): Promise<SessionListItem> {
+    return invoke<SessionListItem>("add_manual_session", {
+      gameId: input.gameId,
+      startedAt: input.startedAt,
+      durationSeconds: input.durationSeconds,
+    });
+  },
+
+  /** 删除会话并回写累计值。 */
+  deleteSession(sessionId: string): Promise<DeleteSessionResult> {
+    return invoke<DeleteSessionResult>("delete_session", { sessionId });
   },
 
   /** 统计页主查询。 */

@@ -5,15 +5,19 @@ import UpdatePromptDialog from "./components/UpdatePromptDialog";
 import GamepadHintBar from "./components/GamepadHintBar";
 import LibraryPage from "./pages/LibraryPage";
 import StatsPage from "./pages/StatsPage";
+import SessionsPage from "./pages/SessionsPage";
 import SettingsPage from "./pages/SettingsPage";
 import styles from "./App.module.css";
 import { checkForUpdate } from "./services/updater";
 import type { Update } from "@tauri-apps/plugin-updater";
+import type { StatsRange } from "./types/stats";
 
-type Page = "library" | "stats" | "settings";
+type Page = "library" | "stats" | "sessions" | "settings";
 
 export default function App() {
   const [page, setPage] = useState<Page>("library");
+  // 时间线页进入时继承统计页当前区间
+  const [sessionsRange, setSessionsRange] = useState<StatsRange>("week");
   // 启动静默检查发现的新版本（弹窗展示，弹窗内直接升级）
   const [pendingUpdate, setPendingUpdate] = useState<Update | null>(null);
 
@@ -41,7 +45,18 @@ export default function App() {
         {page === "settings" ? (
           <SettingsPage onBack={() => setPage("library")} />
         ) : page === "stats" ? (
-          <StatsPage onBack={() => setPage("library")} />
+          <StatsPage
+            onBack={() => setPage("library")}
+            onOpenSessions={(range) => {
+              setSessionsRange(range);
+              setPage("sessions");
+            }}
+          />
+        ) : page === "sessions" ? (
+          <SessionsPage
+            initialRange={sessionsRange}
+            onBack={() => setPage("stats")}
+          />
         ) : (
           <LibraryPage
             onOpenSettings={() => setPage("settings")}

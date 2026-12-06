@@ -3,8 +3,8 @@
 use serde::Serialize;
 use tauri::State;
 
-use crate::database::stats;
 use crate::database::Db;
+use crate::database::stats;
 use crate::error::{AppError, AppResult};
 
 /// 统计页主查询结果。

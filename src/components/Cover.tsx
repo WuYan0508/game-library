@@ -4,7 +4,8 @@ import type { Game } from "../types/game";
 import styles from "./Cover.module.css";
 
 interface CoverProps {
-  game: Game;
+  /** 只需要封面 / 图标路径 —— 会话历史行等场景可传部分字段。 */
+  game: Pick<Game, "name" | "coverPath" | "iconPath">;
 }
 
 /**

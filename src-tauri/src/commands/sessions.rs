@@ -5,8 +5,8 @@ use tauri::State;
 
 use crate::database::Db;
 use crate::database::games;
-use crate::database::session_edit;
-use crate::error::AppResult;
+use crate::database::session_history;
+use crate::error::{AppError, AppResult};
 use crate::tracker::session::{ActiveSessionDto, SessionEnded, SessionManager, SessionStarted};
 
 /// 从应用内启动游戏，并开始跟踪这次会话。
@@ -64,25 +64,52 @@ pub fn add_manual_session(
     game_id: String,
     started_at: String,
     duration_seconds: i64,
-) -> AppResult<session_edit::GameSessionDto> {
-    db.with_tx(|tx| session_edit::add_manual(tx, &game_id, &started_at, duration_seconds))
+) -> AppResult<session_history::SessionListItem> {
+    db.with_tx(|tx| {
+        session_history::add_manual(
+            tx,
+            &game_id,
+            &started_at,
+            duration_seconds,
+            local_tz_offset_minutes(),
+        )
+    })
 }
 
-/// 改写会话时长（ADR-26）。
-#[tauri::command]
-pub fn update_session_duration(
-    db: State<'_, Db>,
-    session_id: String,
-    duration_seconds: i64,
-) -> AppResult<session_edit::GameSessionDto> {
-    db.with_tx(|tx| session_edit::update_duration(tx, &session_id, duration_seconds))
-}
-
-/// 删除会话并回写累计值（ADR-26）。
+/// 删除会话并回写累计值（ADR-31）。不支持改时长（ADR-34）。
 #[tauri::command]
 pub fn delete_session(
     db: State<'_, Db>,
     session_id: String,
-) -> AppResult<session_edit::DeleteSessionResult> {
-    db.with_tx(|tx| session_edit::delete_session(tx, &session_id))
+) -> AppResult<session_history::DeleteSessionResult> {
+    db.with_tx(|tx| session_history::delete_session(tx, &session_id, local_tz_offset_minutes()))
+}
+
+/// 时间线 / 单游戏明细共用的分页查询（ADR-26 / 28 / 29）。
+#[tauri::command]
+pub fn list_sessions(
+    db: State<'_, Db>,
+    range: String,
+    game_id: Option<String>,
+    before: Option<String>,
+    limit: Option<i32>,
+) -> AppResult<session_history::SessionPage> {
+    let parsed = crate::database::stats::StatsRange::parse(&range)
+        .ok_or_else(|| AppError::invalid_argument("不支持的统计区间"))?;
+    let tz = local_tz_offset_minutes();
+    db.with_conn(|conn| {
+        session_history::list_sessions(
+            conn,
+            parsed,
+            game_id.as_deref(),
+            before.as_deref(),
+            limit.unwrap_or(20),
+            tz,
+        )
+    })
+}
+
+/// 本地时区偏移（分钟）。
+fn local_tz_offset_minutes() -> i32 {
+    chrono::Local::now().offset().local_minus_utc() / 60
 }

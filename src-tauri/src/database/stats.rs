@@ -211,7 +211,11 @@ pub fn range_start_utc(
     let midnight = start_local.and_hms_opt(0, 0, 0)?;
     let tz = FixedOffset::east_opt(tz_offset_minutes * 60)?;
     let local_dt = tz.from_local_datetime(&midnight).single()?;
-    Some(local_dt.with_timezone(&Utc).to_rfc3339_opts(SecondsFormat::Millis, true))
+    Some(
+        local_dt
+            .with_timezone(&Utc)
+            .to_rfc3339_opts(SecondsFormat::Millis, true),
+    )
 }
 
 /// 拉取统计输入行（JOIN games 取名；running 已排除；按开始时间升序）。

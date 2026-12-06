@@ -53,3 +53,53 @@ export const SESSION_EVENTS = {
   ended: "session://ended",
   recovered: "sessions://recovered",
 } as const;
+
+/** 会话历史行（时间线 / 单游戏明细共用）。 */
+export interface SessionListItem {
+  id: string;
+  gameId: string;
+  gameName: string;
+  iconPath: string | null;
+  coverPath: string | null;
+  startedAt: string;
+  endedAt: string | null;
+  /** YYYY-MM-DD 本地日期（后端算好，前端直接当分组键）。 */
+  localDate: string;
+  durationSeconds: number;
+  /** ended_at - started_at，仅展示；缺失时后端按 started_at + duration 兜底。 */
+  wallClockSeconds: number;
+  status: "completed" | "interrupted";
+  origin: "app" | "manual";
+}
+
+/** 本页涉及日期的全量当日小计（ADR-29：可能包含本页之外的记录）。 */
+export interface DayTotal {
+  date: string;
+  seconds: number;
+  sessions: number;
+}
+
+/** 分页结果（游标 ADR-28）。 */
+export interface SessionPage {
+  items: SessionListItem[];
+  /** 下一页游标；null 表示没有更多。 */
+  nextBefore: string | null;
+  dayTotals: DayTotal[];
+}
+
+/** 删除会话的结果。 */
+export interface DeleteSessionResult {
+  /** 被删除的那条记录。 */
+  removed: SessionListItem;
+  /** 删除后该游戏的累计时长。 */
+  totalPlaySeconds: number;
+  /** 是否因删除最后一次会话而回退了最近游玩时间。 */
+  lastPlayedRewound: boolean;
+}
+
+/** 手动补记输入（startedAt 为 UTC ISO8601）。 */
+export interface ManualSessionInput {
+  gameId: string;
+  startedAt: string;
+  durationSeconds: number;
+}

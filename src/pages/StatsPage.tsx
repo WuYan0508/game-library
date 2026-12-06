@@ -19,33 +19,25 @@ const RANGES: ReadonlyArray<{ value: StatsRange; label: string }> = [
   { value: "all", label: "全部" },
 ];
 
-/** 把 daily 序列聚合成柱状图条目（周 = 7 天，月 = 按周聚合，全部 = 按月聚合）。 */
+/** 把 daily 序列聚合成柱状图条目（周 = 7 天逐日，月 = 本月逐日，全部 = 按月聚合）。 */
 function buildBars(
   daily: DailyPoint[],
   range: StatsRange,
-): Array<{ label: string; seconds: number }> {
+): Array<{ label: string; seconds: number; showLabel: boolean }> {
   if (range === "week") {
     return daily.map((point) => ({
       label: point.date.slice(5).replace("-", "/"),
       seconds: point.seconds,
+      showLabel: true,
     }));
   }
   if (range === "month") {
-    // 按自然周（周一起）聚合
-    const buckets = new Map<string, { label: string; seconds: number }>();
-    for (const point of daily) {
-      const date = new Date(`${point.date}T00:00:00`);
-      const weekday = (date.getDay() + 6) % 7; // 周一 = 0
-      date.setDate(date.getDate() - weekday);
-      const key = date.toISOString().slice(0, 10);
-      const bucket = buckets.get(key) ?? {
-        label: key.slice(5).replace("-", "/"),
-        seconds: 0,
-      };
-      bucket.seconds += point.seconds;
-      buckets.set(key, bucket);
-    }
-    return [...buckets.values()];
+    // 本月逐日一柱，每根柱子都显示日号（用户反馈：日期不能省）
+    return daily.map((point) => ({
+      label: String(Number(point.date.slice(8))),
+      seconds: point.seconds,
+      showLabel: true,
+    }));
   }
   // 全部：按月聚合
   const buckets = new Map<string, { label: string; seconds: number }>();
@@ -58,10 +50,17 @@ function buildBars(
     bucket.seconds += point.seconds;
     buckets.set(key, bucket);
   }
-  return [...buckets.values()];
+  return [...buckets.values()].map((bucket) => ({ ...bucket, showLabel: true }));
 }
 
-export default function StatsPage({ onBack }: { onBack: () => void }) {
+export default function StatsPage({
+  onBack,
+  onOpenSessions,
+}: {
+  onBack: () => void;
+  /** 打开时间线页（继承当前区间）。 */
+  onOpenSessions: (range: StatsRange) => void;
+}) {
   const { range, setRange, stats, allStats, loading, error, reload } = useStats();
   const [focusedGameId, setFocusedGameId] = useState<string | null>(null);
   const [detailGame, setDetailGame] = useState<Game | null>(null);
@@ -109,10 +108,14 @@ export default function StatsPage({ onBack }: { onBack: () => void }) {
         }
         return;
       }
-      // detail / menu：统计页不使用
+      if (action === "detail") {
+        onOpenSessions(range); // Y 键：打开时间线页
+        return;
+      }
     },
     [
       { key: "A", label: "查看" },
+      { key: "Y", label: "游玩记录" },
       { key: "B", label: "返回" },
       { key: "←→", label: "切换区间" },
     ],
@@ -186,6 +189,14 @@ export default function StatsPage({ onBack }: { onBack: () => void }) {
             </button>
           ))}
         </div>
+        <button
+          className={styles.sessionsButton}
+          type="button"
+          onClick={() => onOpenSessions(range)}
+          aria-label="查看游玩记录"
+        >
+          游玩记录
+        </button>
       </header>
 
       {loading ? (
@@ -231,7 +242,7 @@ export default function StatsPage({ onBack }: { onBack: () => void }) {
 
           <div className={styles.trendRow}>
             <div className={styles.chartPanel}>
-              <span className={styles.panelTitle}>每日时长</span>
+              <span className={styles.panelTitle}>时长</span>
               <div className={styles.barChart}>
                 {bars.map((bar) => (
                   <div key={bar.label} className={styles.barColumn}>
@@ -244,7 +255,9 @@ export default function StatsPage({ onBack }: { onBack: () => void }) {
                         title={formatPlayTime(bar.seconds)}
                       />
                     </div>
-                    <span className={styles.barLabel}>{bar.label}</span>
+                    <span className={styles.barLabel}>
+                      {bar.showLabel ? bar.label : ""}
+                    </span>
                   </div>
                 ))}
               </div>
