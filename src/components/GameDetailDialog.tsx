@@ -178,6 +178,13 @@ export default function GameDetailDialog({
               </span>
               <span className={styles.muted}>
                 累计时长 {formatPlayTime(game.totalPlaySeconds)}
+                <button
+                  className={styles.sessionsButton}
+                  type="button"
+                  onClick={() => setSessionsOpen(true)}
+                >
+                  游玩记录
+                </button>
               </span>
               {game.isLauncher && (
                 <span className={styles.muted}>通过平台启动器启动，计时可能不准确</span>
@@ -280,13 +287,6 @@ export default function GameDetailDialog({
           </div>
         </div>
 
-          <button
-            className={styles.sessionsButton}
-            type="button"
-            onClick={() => setSessionsOpen(true)}
-          >
-            游玩记录
-          </button>
         <footer className={styles.footer}>
           <button className={styles.ghost} type="button" onClick={onClose}>
             取消

@@ -345,3 +345,23 @@
   font-size: 13px;
   cursor: pointer;
 }
+
+/* 游玩记录入口（概要区「累计时长」旁的内联胶囊按钮） */
+.sessionsButton {
+  display: inline-flex;
+  margin-left: 10px;
+  padding: 3px 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+  vertical-align: middle;
+}
+
+.sessionsButton:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+  border-color: var(--accent-border);
+}
