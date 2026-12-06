@@ -267,6 +267,10 @@
 .sessionList {
   display: grid;
   gap: 6px;
+  /* 展开全部时列表自身滚动，避免撑破对话框高度（用户反馈：内容超出且无法滚动） */
+  max-height: 340px;
+  overflow-y: auto;
+  padding-right: 2px;
 }
 
 .expandSessions,
