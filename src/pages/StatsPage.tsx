@@ -53,6 +53,18 @@ function buildBars(
   return [...buckets.values()].map((bucket) => ({ ...bucket, showLabel: true }));
 }
 
+/** 纵坐标刻度用的紧凑时长格式。 */
+function compactDuration(seconds: number): string {
+  if (seconds >= 3600) {
+    const hours = seconds / 3600;
+    return `${hours % 1 === 0 ? hours : hours.toFixed(1)} 时`;
+  }
+  if (seconds >= 60) {
+    return `${Math.round(seconds / 60)} 分`;
+  }
+  return `${Math.round(seconds)} 秒`;
+}
+
 export default function StatsPage({
   onBack,
   onOpenSessions,
@@ -231,7 +243,7 @@ export default function StatsPage({
               </span>
             </div>
             <div className={styles.metricCard}>
-              <span className={styles.metricLabel}>平均每局</span>
+              <span className={styles.metricLabel}>平均每次</span>
               <span className={styles.metricValue}>
                 {stats.sessionCount > 0
                   ? formatPlayTime(Math.round(stats.totalSeconds / stats.sessionCount))
@@ -243,7 +255,13 @@ export default function StatsPage({
           <div className={styles.trendRow}>
             <div className={styles.chartPanel}>
               <span className={styles.panelTitle}>时长</span>
-              <div className={styles.barChart}>
+              <div className={styles.chartRow}>
+                <div className={styles.yAxis}>
+                  <span>{compactDuration(barMax)}</span>
+                  <span>{compactDuration(Math.round(barMax / 2))}</span>
+                  <span>0</span>
+                </div>
+                <div className={styles.barChart}>
                 {bars.map((bar) => (
                   <div key={bar.label} className={styles.barColumn}>
                     <div className={styles.barTrack}>
@@ -260,6 +278,7 @@ export default function StatsPage({
                     </span>
                   </div>
                 ))}
+              </div>
               </div>
             </div>
             <div className={styles.topPanel}>

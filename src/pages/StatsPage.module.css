@@ -2,6 +2,9 @@
   height: 100%;
   overflow-y: auto;
   padding: 16px 20px 24px;
+  /* 统计页不做文本选取（用户反馈：避免长按误选） */
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .header {
@@ -132,11 +135,37 @@
   opacity: 0.85;
 }
 
+.chartRow {
+  display: flex;
+  gap: 8px;
+  height: 140px;
+}
+
+.yAxis {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: flex-end;
+  width: 52px;
+  flex-shrink: 0;
+  font-size: 10.5px;
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+}
+
 .barChart {
   display: flex;
   align-items: flex-end;
   gap: 6px;
-  height: 140px;
+  height: 100%;
+  flex: 1 1 auto;
+  min-width: 0;
+  /* 纵轴网格线：底部 / 中点 / 顶部 */
+  background-image: repeating-linear-gradient(
+    to top,
+    var(--border) 0 1px,
+    transparent 1px 70px
+  );
 }
 
 .barColumn {
