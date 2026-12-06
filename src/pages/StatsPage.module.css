@@ -12,13 +12,13 @@
 }
 
 .backButton {
-  width: 30px;
-  height: 30px;
+  width: 28px;
+  height: 28px;
   border: 1px solid var(--border);
-  border-radius: var(--radius-sm, 6px);
+  border-radius: 999px;
   background: var(--surface);
   color: var(--text);
-  font-size: 14px;
+  font-size: 13px;
   cursor: pointer;
 }
 
@@ -60,6 +60,22 @@
   background: var(--accent);
   color: #ffffff;
   font-weight: 500;
+}
+
+/* 与区间切换按钮同一套胶囊样式（用户反馈：头部按钮统一） */
+.sessionsButton {
+  padding: 5px 14px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-solid);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.sessionsButton:hover {
+  background: var(--surface-hover);
+  color: var(--text);
 }
 
 .body {
