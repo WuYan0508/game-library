@@ -27,6 +27,7 @@ import styles from "./LibraryPage.module.css";
 
 interface LibraryPageProps {
   onOpenSettings: () => void;
+  onOpenStats: () => void;
 }
 
 const SORT_OPTIONS: ReadonlyArray<{ value: GameSortField; label: string }> = [
@@ -39,7 +40,7 @@ const SORT_OPTIONS: ReadonlyArray<{ value: GameSortField; label: string }> = [
 /** 输入防抖：避免每次按键都打一次数据库。 */
 const SEARCH_DEBOUNCE_MS = 200;
 
-export default function LibraryPage({ onOpenSettings }: LibraryPageProps) {
+export default function LibraryPage({ onOpenSettings, onOpenStats }: LibraryPageProps) {
   const [keyword, setKeyword] = useState("");
   const [debouncedKeyword, setDebouncedKeyword] = useState("");
   // 排序偏好持久化：重启后恢复上次的选择（含「自定义」）
@@ -297,6 +298,14 @@ export default function LibraryPage({ onOpenSettings }: LibraryPageProps) {
           placeholder="搜索游戏"
           aria-label="搜索游戏"
         />
+
+        <button
+          className={styles.ghostButton}
+          type="button"
+          onClick={() => onOpenStats()}
+        >
+          统计
+        </button>
 
         <button
           className={styles.ghostButton}

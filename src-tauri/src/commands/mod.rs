@@ -18,6 +18,7 @@ pub mod games;
 pub mod import;
 pub mod maintenance;
 pub mod sessions;
+pub mod stats;
 pub mod system;
 pub mod tray_settings;
 

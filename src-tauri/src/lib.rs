@@ -193,6 +193,7 @@ pub fn run() {
             commands::sessions::add_manual_session,
             commands::sessions::update_session_duration,
             commands::sessions::delete_session,
+            commands::stats::get_play_stats,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

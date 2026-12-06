@@ -4,12 +4,13 @@ import TitleBar from "./components/TitleBar";
 import UpdatePromptDialog from "./components/UpdatePromptDialog";
 import GamepadHintBar from "./components/GamepadHintBar";
 import LibraryPage from "./pages/LibraryPage";
+import StatsPage from "./pages/StatsPage";
 import SettingsPage from "./pages/SettingsPage";
 import styles from "./App.module.css";
 import { checkForUpdate } from "./services/updater";
 import type { Update } from "@tauri-apps/plugin-updater";
 
-type Page = "library" | "settings";
+type Page = "library" | "stats" | "settings";
 
 export default function App() {
   const [page, setPage] = useState<Page>("library");
@@ -39,8 +40,13 @@ export default function App() {
       <main className={styles.content}>
         {page === "settings" ? (
           <SettingsPage onBack={() => setPage("library")} />
+        ) : page === "stats" ? (
+          <StatsPage onBack={() => setPage("library")} />
         ) : (
-          <LibraryPage onOpenSettings={() => setPage("settings")} />
+          <LibraryPage
+            onOpenSettings={() => setPage("settings")}
+            onOpenStats={() => setPage("stats")}
+          />
         )}
         {pendingUpdate && (
           <UpdatePromptDialog

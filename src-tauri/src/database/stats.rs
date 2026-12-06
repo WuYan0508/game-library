@@ -4,9 +4,13 @@
 //! 归组、求和、区间裁剪全部在本模块完成 —— 时区偏移与「今天」由调用方注入，
 //! 保证可单测（测试固定 +480 分钟，见设计文档 §9.1）。
 
+use rusqlite::Connection;
+
+use crate::error::{AppError, AppResult};
+
 use std::collections::{BTreeMap, HashMap};
 
-use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate};
+use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, SecondsFormat, TimeZone, Utc};
 use serde::Serialize;
 
 /// 统计区间（ADR-23）：本周（本地周一起）/ 本月（本地 1 日起）/ 全部。
@@ -189,6 +193,73 @@ pub fn aggregate(
         top_games,
         library_total_seconds,
     }
+}
+
+/// 区间起点的 UTC 字符串（SQL 粗筛用，ADR-21）；`All` 返回 None。
+pub fn range_start_utc(
+    range: StatsRange,
+    now_local: NaiveDate,
+    tz_offset_minutes: i32,
+) -> Option<String> {
+    let start_local = match range {
+        StatsRange::Week => {
+            now_local - Duration::days(now_local.weekday().num_days_from_monday() as i64)
+        }
+        StatsRange::Month => NaiveDate::from_ymd_opt(now_local.year(), now_local.month(), 1)?,
+        StatsRange::All => return None,
+    };
+    let midnight = start_local.and_hms_opt(0, 0, 0)?;
+    let tz = FixedOffset::east_opt(tz_offset_minutes * 60)?;
+    let local_dt = tz.from_local_datetime(&midnight).single()?;
+    Some(local_dt.with_timezone(&Utc).to_rfc3339_opts(SecondsFormat::Millis, true))
+}
+
+/// 拉取统计输入行（JOIN games 取名；running 已排除；按开始时间升序）。
+pub fn fetch_rows(conn: &Connection, since_utc: Option<&str>) -> AppResult<Vec<StatsRow>> {
+    let mut sql = String::from(
+        "SELECT s.game_id, g.name AS game_name, s.started_at, s.duration_seconds, s.status \
+         FROM play_sessions s JOIN games g ON g.id = s.game_id WHERE s.status != 'running'",
+    );
+    if since_utc.is_some() {
+        sql.push_str(" AND s.started_at >= ?1");
+    }
+    sql.push_str(" ORDER BY s.started_at ASC");
+
+    let map_row = |row: &rusqlite::Row| -> rusqlite::Result<StatsRow> {
+        Ok(StatsRow {
+            game_id: row.get(0)?,
+            game_name: row.get(1)?,
+            started_at: row.get(2)?,
+            duration_seconds: row.get(3)?,
+            status: row.get(4)?,
+        })
+    };
+
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|err| AppError::database("读取会话统计失败").with_detail(err.to_string()))?;
+    let rows: Vec<StatsRow> = if let Some(since) = since_utc {
+        stmt.query_map(rusqlite::params![since], map_row)
+            .map_err(|err| AppError::database("读取会话统计失败").with_detail(err.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| AppError::database("读取会话统计失败").with_detail(err.to_string()))?
+    } else {
+        stmt.query_map([], map_row)
+            .map_err(|err| AppError::database("读取会话统计失败").with_detail(err.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| AppError::database("读取会话统计失败").with_detail(err.to_string()))?
+    };
+    Ok(rows)
+}
+
+/// 全库累计时长（`library_total_seconds` 的来源，避免与会话扫描重复）。
+pub fn library_total(conn: &Connection) -> AppResult<i64> {
+    conn.query_row(
+        "SELECT COALESCE(SUM(total_play_seconds), 0) FROM games",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(|err| AppError::database("读取全库累计时长失败").with_detail(err.to_string()))
 }
 
 /// 生成 [start, end] 的连续日轴，无会话的日期补 0。

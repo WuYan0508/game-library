@@ -22,6 +22,7 @@ import type {
   StopTrackingResult,
 } from "../types/session";
 import type { AppError, AppDataPath, AppInfo } from "../types/system";
+import type { PlayStats, StatsRange } from "../types/stats";
 
 /** 后端结构化错误的类型守卫。invoke 失败时 reject 的是 `{ code, message }` 普通对象。 */
 export function isAppError(value: unknown): value is AppError {
@@ -140,6 +141,11 @@ export const gameApi = {
       gameId,
       sourcePath,
     });
+  },
+
+  /** 统计页主查询。 */
+  getPlayStats(range: StatsRange): Promise<PlayStats> {
+    return invoke<PlayStats>("get_play_stats", { range });
   },
 
   /** 内存优化（触发提权子进程，Mem Reduct 同款三步清理）。warn = 部分步骤失败说明。 */
