@@ -12,9 +12,9 @@ pub mod covers;
 pub mod database;
 pub mod discovery;
 pub mod error;
-pub mod memclean;
 pub mod importer;
 pub mod launcher;
+pub mod memclean;
 pub mod platform;
 pub mod tracker;
 
@@ -211,25 +211,26 @@ pub fn mem_clean_child(result_path: Option<&str>) -> i32 {
 /// 重建托盘菜单：最近启动的游戏（带图标，最多 5 个）+ 打开游戏库 + 退出。
 /// 在应用启动与每次成功启动游戏后调用。
 pub fn update_tray_menu(app: &tauri::AppHandle) {
-    use tauri::menu::{IconMenuItem, MenuItem, MenuBuilder};
     use tauri::Manager;
+    use tauri::menu::{IconMenuItem, MenuBuilder, MenuItem};
 
     let Some(tray) = app.tray_by_id("main-tray") else {
         return;
     };
 
-    let recent_games: Vec<crate::database::models::Game> = match app.try_state::<crate::database::Db>() {
-        Some(db) => db
-            .with_conn(|conn| {
-                let ids = crate::database::sessions::recent_game_ids(conn, 5)?;
-                Ok(ids
-                    .iter()
-                    .filter_map(|id| crate::database::games::get(conn, id).ok())
-                    .collect::<Vec<_>>())
-            })
-            .unwrap_or_default(),
-        None => Vec::new(),
-    };
+    let recent_games: Vec<crate::database::models::Game> =
+        match app.try_state::<crate::database::Db>() {
+            Some(db) => db
+                .with_conn(|conn| {
+                    let ids = crate::database::sessions::recent_game_ids(conn, 5)?;
+                    Ok(ids
+                        .iter()
+                        .filter_map(|id| crate::database::games::get(conn, id).ok())
+                        .collect::<Vec<_>>())
+                })
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
 
     let mut builder = MenuBuilder::new(app);
 
@@ -301,12 +302,7 @@ fn load_menu_icon(
     let data_dir = crate::commands::app_data_dir(app).ok()?;
     let bytes = std::fs::read(data_dir.join(relative)).ok()?;
     let decoded = image::load_from_memory(&bytes).ok()?;
-    let resized = image::imageops::resize(
-        &decoded,
-        32,
-        32,
-        image::imageops::FilterType::Triangle,
-    );
+    let resized = image::imageops::resize(&decoded, 32, 32, image::imageops::FilterType::Triangle);
     Some(tauri::image::Image::new_owned(resized.into_raw(), 32, 32))
 }
 
@@ -327,9 +323,7 @@ fn show_main_window(app: &tauri::AppHandle) {
                 let _ = window.set_size(tauri::PhysicalSize::new(size.width, size.height + 1));
                 let _ = window.set_size(tauri::PhysicalSize::new(size.width, size.height));
             }
-            log::info!(
-                "托盘恢复：窗口此前不可见，已触发重渲染（was_minimized={was_minimized}）"
-            );
+            log::info!("托盘恢复：窗口此前不可见，已触发重渲染（was_minimized={was_minimized}）");
         } else {
             log::info!("托盘点击：窗口已可见，仅聚焦");
         }

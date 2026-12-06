@@ -6,6 +6,7 @@
 pub mod games;
 pub mod models;
 pub mod sessions;
+pub mod stats;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -96,6 +97,7 @@ fn migrations() -> Migrations<'static> {
     Migrations::new(vec![
         M::up(MIGRATION_0001),
         M::up(include_str!("migrations/0002_custom_order.sql")),
+        M::up(include_str!("migrations/0003_play_stats.sql")),
     ])
 }
 

@@ -102,9 +102,7 @@ pub(crate) fn import_game_icon_impl(
         let mut bytes = std::io::Cursor::new(Vec::new());
         decoded
             .write_to(&mut bytes, image::ImageFormat::Png)
-            .map_err(|err| {
-                AppError::internal("图标转码失败").with_detail(format!("{err}"))
-            })?;
+            .map_err(|err| AppError::internal("图标转码失败").with_detail(format!("{err}")))?;
         bytes.into_inner()
     };
 
@@ -123,8 +121,11 @@ pub(crate) fn import_game_icon_impl(
     })?;
     let destination = directory.join(&file_name);
     std::fs::write(&destination, &png).map_err(|err| {
-        AppError::internal("写入图标失败")
-            .with_detail(format!("{} -> {}: {err}", destination.display(), err))
+        AppError::internal("写入图标失败").with_detail(format!(
+            "{} -> {}: {err}",
+            destination.display(),
+            err
+        ))
     })?;
     let stored = format!("{}/{}", icon_store::ICONS_DIR, file_name);
 
@@ -223,14 +224,9 @@ mod tests {
         };
         let temp = TempDir::new("icon-import");
         let db = Db::open_in_memory().expect("内存库");
-        let game = add_game_from_exe_impl(
-            &db,
-            &temp.data(),
-            exe_path,
-            Some("我的游戏".into()),
-            None,
-        )
-        .expect("导入游戏");
+        let game =
+            add_game_from_exe_impl(&db, &temp.data(), exe_path, Some("我的游戏".into()), None)
+                .expect("导入游戏");
 
         let source = write_test_png(&temp.data(), "icon-src.png", 64, 64);
         let result =

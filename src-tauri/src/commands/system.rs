@@ -192,13 +192,32 @@ pub struct MemOptimizeResult {
 /// 执行内存优化：拉起提权子进程完成 Mem Reduct 同款三步清理。
 #[tauri::command]
 pub fn mem_optimize() -> AppResult<MemOptimizeResult> {
-    let (before_mb, after_mb, warn) = crate::memclean::optimize_with_elevation()
-        .map_err(AppError::invalid_argument)?;
-    let freed_mb = after_mb.saturating_sub(before_mb);
-    Ok(MemOptimizeResult {
-        before_mb,
-        after_mb,
-        freed_mb,
-        warn,
-    })
+    log::info!("内存优化：开始（发起提权子进程）");
+    let started = std::time::Instant::now();
+    match crate::memclean::optimize_with_elevation() {
+        Ok((before_mb, after_mb, warn)) => {
+            let freed_mb = after_mb.saturating_sub(before_mb);
+            match &warn {
+                Some(warn) => log::warn!(
+                    "内存优化完成（部分步骤失败）：释放 {freed_mb} MB，耗时 {:?}，{}",
+                    started.elapsed(),
+                    warn
+                ),
+                None => log::info!(
+                    "内存优化完成：释放 {freed_mb} MB，耗时 {:?}",
+                    started.elapsed()
+                ),
+            }
+            Ok(MemOptimizeResult {
+                before_mb,
+                after_mb,
+                freed_mb,
+                warn,
+            })
+        }
+        Err(err) => {
+            log::error!("内存优化失败（耗时 {:?}）：{}", started.elapsed(), err);
+            Err(AppError::invalid_argument(err))
+        }
+    }
 }

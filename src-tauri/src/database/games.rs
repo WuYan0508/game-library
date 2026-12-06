@@ -775,3 +775,78 @@ mod tests {
         assert_ne!(a, normalize_launch_key("C:\\Games\\Demo.exe", "-foo"));
     }
 }
+
+#[cfg(test)]
+mod last_played_tests {
+    use super::*;
+    use crate::database::Db;
+    use crate::database::models::{GameSort, SortOrder, SourceType};
+
+    fn sample<'a>(name: &'a str, launch_path: &'a str) -> InsertGame<'a> {
+        InsertGame {
+            id: crate::database::sessions::new_id(),
+            name,
+            original_name: name,
+            source_type: SourceType::Exe,
+            source_path: launch_path,
+            launch_path,
+            launch_args: "",
+            working_directory: None,
+            cover_path: None,
+            icon_path: None,
+            is_launcher: false,
+        }
+    }
+
+    /// 测试 #8：lastPlayed 排序 —— 降序时有值的在前，NULL 沉底（ADR-24）。
+    #[test]
+    fn last_played_desc_puts_null_last() {
+        let db = Db::open_in_memory().expect("内存库");
+        db.with_conn(|conn| {
+            let a = insert(conn, &sample("有记录的游戏", "C:////a.exe")).expect("插入 a");
+            let _b = insert(conn, &sample("没玩过乙", "C:////b.exe")).expect("插入 b");
+            let _c = insert(conn, &sample("没玩过丙", "C:////c.exe")).expect("插入 c");
+
+            conn.execute(
+                "UPDATE games SET last_played_at = '2026-12-01T10:00:00.000Z' WHERE id = ?1",
+                rusqlite::params![a.id],
+            )
+            .expect("写入 last_played_at");
+            Ok(())
+        })
+        .expect("准备数据");
+
+        let games = db
+            .with_conn(|conn| list(conn, GameSort::LastPlayed, SortOrder::Desc))
+            .expect("列表");
+        assert_eq!(games.len(), 3);
+        assert_eq!(games[0].name, "有记录的游戏"); // 有值在前
+        assert!(games[1].last_played_at.is_none());
+        assert!(games[2].last_played_at.is_none()); // NULL 沉底
+    }
+
+    /// 测试 #9：lastPlayed + asc —— 不 panic，NULL 在前（记录为已知行为）。
+    #[test]
+    fn last_played_asc_null_first_is_known_behavior() {
+        let db = Db::open_in_memory().expect("内存库");
+        db.with_conn(|conn| {
+            let a = insert(conn, &sample("有记录的游戏", "C:////a.exe")).expect("插入 a");
+            let _b = insert(conn, &sample("没玩过乙", "C:////b.exe")).expect("插入 b");
+
+            conn.execute(
+                "UPDATE games SET last_played_at = '2026-12-01T10:00:00.000Z' WHERE id = ?1",
+                rusqlite::params![a.id],
+            )
+            .expect("写入 last_played_at");
+            Ok(())
+        })
+        .expect("准备数据");
+
+        let games = db
+            .with_conn(|conn| list(conn, GameSort::LastPlayed, SortOrder::Asc))
+            .expect("列表");
+        assert_eq!(games.len(), 2);
+        assert!(games[0].last_played_at.is_none()); // NULL 在前
+        assert!(games[1].last_played_at.is_some());
+    }
+}

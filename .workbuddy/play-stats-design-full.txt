@@ -1,0 +1,1944 @@
+---
+title: play-stats-design
+---
+
+<Heading id="zaVmF0tBHlyYN6kUlOerPP" level="1">
+  游玩统计与回顾 · 设计文档（v2.4 候选）
+</Heading>
+
+<BlockQuote id="jt8IcGL8TgM8xzTFRfIDBw">
+  <Paragraph id="mHVdX5gWqKX1zWgnBOlelH">
+    状态：<Mark bold>设计稿，待评审</Mark>（未开始编码）\
+    关联文档：`docs/architecture.md`（ADR-01 ~ ADR-19）、`docs/implementation-plan.md`\
+    本文新增决策编号从 <Mark bold>ADR-20</Mark> 起，评审通过后合并进 `architecture.md` §14。
+  </Paragraph>
+</BlockQuote>
+
+<Divider id="dy0Zyly0G7uEzr7Z8m1N2L" />
+
+<Heading id="x0CIhZzqACTqnyi66Ardfv" level="2">
+  1. 背景
+</Heading>
+
+<Paragraph id="ROfX2bnhzVT8hynlEHWM1W">
+  三个事实决定了这个需求的形状：
+</Paragraph>
+
+<NumberedList id="beKflCcDwxThLyummRp705">
+  <Mark bold>时长数据已经完整存在，但只露了 5%。</Mark>\
+  `play_sessions` 每次会话一行（`started_at` / `ended_at` / `duration_seconds` / `status`），\
+  而 UI 只在卡片上显示 `games.total_play_seconds` 一个总数。
+</NumberedList>
+
+<NumberedList id="uLx1DgTUh7ugGVeDfOY44K">
+  <Mark bold>`games.last_played_at` 一直在写，但排序里没有它。</Mark>\
+  `settle_and_accumulate` 每次结算都会写 `last_played_at`\
+  （见 `database/sessions.rs`），`GameSort` 枚举却只有 `name` / `playTime` / `createdAt` / `custom`。
+</NumberedList>
+
+<NumberedList id="v6BdIVlwG02kEZiWY2iWQF">
+  <Mark bold>时长一旦记错，用户既无法确认也无法修正。</Mark>\
+  会话记录没有任何读取入口；`stop_tracking` 只能停表，不能改数。
+</NumberedList>
+
+<Paragraph id="lhbfeq7j3QMHLshA3MzLDY">
+  因此本轮不是「加一个新功能」，而是<Mark bold>把已采集的数据补上读取路径与修正路径</Mark>。
+</Paragraph>
+
+<Heading id="7A5HKzR6VsWqz48HnSImg6" level="2">
+  2. 目标与非目标
+</Heading>
+
+<Heading id="D4eVYFJHPezfjWhqNVCsB5" level="3">
+  2.1 目标
+</Heading>
+
+<Table id="tUKgWkn780214zu7zG3tFI" readonly rowHeader>
+  <TableRow id="wAmYnL7qnczGkNGALTrQcn">
+    <TableCell id="ctc1_WyJ0VUtnV2tuNzgwMjE0enU3ekczdEZJIiwid0FtWW5MN3FuY3pHa05HQUxUclFjbiIsIk9VSFIweW1Bd2xyTEZWb2tHbEJaWEciXQ_cell">
+      <Paragraph id="ctc1_WyJ0VUtnV2tuNzgwMjE0enU3ekczdEZJIiwid0FtWW5MN3FuY3pHa05HQUxUclFjbiIsIk9VSFIweW1Bd2xyTEZWb2tHbEJaWEciXQ">
+        目标
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJ0VUtnV2tuNzgwMjE0enU3ekczdEZJIiwid0FtWW5MN3FuY3pHa05HQUxUclFjbiIsIkkxSVNRVzd0cTd2QkVjTGtGTEZtVTUiXQ_cell">
+      <Paragraph id="ctc1_WyJ0VUtnV2tuNzgwMjE0enU3ekczdEZJIiwid0FtWW5MN3FuY3pHa05HQUxUclFjbiIsIkkxSVNRVzd0cTd2QkVjTGtGTEZtVTUiXQ">
+        验收标准
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="taQUa7DSq75iMY5tUpdVFn">
+    <TableCell id="ctc1_WyJ0VUtnV2tuNzgwMjE0enU3ekczdEZJIiwidGFRVWE3RFNxNzVpTVk1dFVwZFZGbiIsIk9VSFIweW1Bd2xyTEZWb2tHbEJaWEciXQ_cell">
+      <Paragraph id="ctc1_WyJ0VUtnV2tuNzgwMjE0enU3ekczdEZJIiwidGFRVWE3RFNxNzVpTVk1dFVwZFZGbiIsIk9VSFIweW1Bd2xyTEZWb2tHbEJaWEciXQ">
+        可看
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJ0VUtnV2tuNzgwMjE0enU3ekczdEZJIiwidGFRVWE3RFNxNzVpTVk1dFVwZFZGbiIsIkkxSVNRVzd0cTd2QkVjTGtGTEZtVTUiXQ_cell">
+      <Paragraph id="ctc1_WyJ0VUtnV2tuNzgwMjE0enU3ekczdEZJIiwidGFRVWE3RFNxNzVpTVk1dFVwZFZGbiIsIkkxSVNRVzd0cTd2QkVjTGtGTEZtVTUiXQ">
+        统计页给出本周 / 本月 / 全部三个区间的总览、每日趋势、常玩排行、日历热力图
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="LL9ovnuIaqqWgtxoVrULOd">
+    <TableCell id="ctc1_WyJ0VUtnV2tuNzgwMjE0enU3ekczdEZJIiwiTEw5b3ZudUlhcXFXZ3R4b1ZyVUxPZCIsIk9VSFIweW1Bd2xyTEZWb2tHbEJaWEciXQ_cell">
+      <Paragraph id="ctc1_WyJ0VUtnV2tuNzgwMjE0enU3ekczdEZJIiwiTEw5b3ZudUlhcXFXZ3R4b1ZyVUxPZCIsIk9VSFIweW1Bd2xyTEZWb2tHbEJaWEciXQ">
+        可查
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJ0VUtnV2tuNzgwMjE0enU3ekczdEZJIiwiTEw5b3ZudUlhcXFXZ3R4b1ZyVUxPZCIsIkkxSVNRVzd0cTd2QkVjTGtGTEZtVTUiXQ_cell">
+      <Paragraph id="ctc1_WyJ0VUtnV2tuNzgwMjE0enU3ekczdEZJIiwiTEw5b3ZudUlhcXFXZ3R4b1ZyVUxPZCIsIkkxSVNRVzd0cTd2QkVjTGtGTEZtVTUiXQ">
+        任一游戏的会话历史可按时间倒序列出，含时段、时长、状态
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="Y52eje1Dibx9TKFvMoGKzB">
+    <TableCell id="ctc1_WyJ0VUtnV2tuNzgwMjE0enU3ekczdEZJIiwiWTUyZWplMURpYng5VEtGdk1vR0t6QiIsIk9VSFIweW1Bd2xyTEZWb2tHbEJaWEciXQ_cell">
+      <Paragraph id="ctc1_WyJ0VUtnV2tuNzgwMjE0enU3ekczdEZJIiwiWTUyZWplMURpYng5VEtGdk1vR0t6QiIsIk9VSFIweW1Bd2xyTEZWb2tHbEJaWEciXQ">
+        可改
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJ0VUtnV2tuNzgwMjE0enU3ekczdEZJIiwiWTUyZWplMURpYng5VEtGdk1vR0t6QiIsIkkxSVNRVzd0cTd2QkVjTGtGTEZtVTUiXQ_cell">
+      <Paragraph id="ctc1_WyJ0VUtnV2tuNzgwMjE0enU3ekczdEZJIiwiWTUyZWplMURpYng5VEtGdk1vR0t6QiIsIkkxSVNRVzd0cTd2QkVjTGtGTEZtVTUiXQ">
+        可补记一次游玩、可删除异常会话、可改写会话时长；累计值同步校正
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="uE4vyi0JKlXKjq4vciClJG">
+    <TableCell id="ctc1_WyJ0VUtnV2tuNzgwMjE0enU3ekczdEZJIiwidUU0dnlpMEpLbFhLanE0dmNpQ2xKRyIsIk9VSFIweW1Bd2xyTEZWb2tHbEJaWEciXQ_cell">
+      <Paragraph id="ctc1_WyJ0VUtnV2tuNzgwMjE0enU3ekczdEZJIiwidUU0dnlpMEpLbFhLanE0dmNpQ2xKRyIsIk9VSFIweW1Bd2xyTEZWb2tHbEJaWEciXQ">
+        顺带
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJ0VUtnV2tuNzgwMjE0enU3ekczdEZJIiwidUU0dnlpMEpLbFhLanE0dmNpQ2xKRyIsIkkxSVNRVzd0cTd2QkVjTGtGTEZtVTUiXQ_cell">
+      <Paragraph id="ctc1_WyJ0VUtnV2tuNzgwMjE0enU3ekczdEZJIiwidUU0dnlpMEpLbFhLanE0dmNpQ2xKRyIsIkkxSVNRVzd0cTd2QkVjTGtGTEZtVTUiXQ">
+        库页排序新增「最近游玩」，打开即最近一款
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+</Table>
+
+<Heading id="ql1tuNLPaVCVeBqmp7Tlbo" level="3">
+  2.2 非目标（本轮明确不做）
+</Heading>
+
+<BulletedList id="pqwI8moViP9mY3JJa6WplS">
+  标签 / 收藏 / 分组（另行设计）
+</BulletedList>
+
+<BulletedList id="thZhGDw8bW1mZaAf72hVm3">
+  数据库备份、导出导入
+</BulletedList>
+
+<BulletedList id="BSxsJkmDDan7fH14B6zRPU">
+  挂机检测、输入空闲判定
+</BulletedList>
+
+<BulletedList id="cS8YflgrbHHorTF2pJyX0i">
+  任何联网能力（在线封面、成就、云同步）
+</BulletedList>
+
+<BulletedList id="lCNq3D42hOGpt27bmY8sVY">
+  修改会话的<Mark bold>开始时间</Mark>（只允许改时长；改起点会让「整段归属某天」的规则失效）
+</BulletedList>
+
+<Heading id="7RnKqAk3Mf3lmfcoKg7sXW" level="2">
+  3. 决策记录
+</Heading>
+
+<Heading id="kw1cLb6Lf3S0IbKRNwFRoL" level="3">
+  ADR-20 统计口径的唯一权威是 `duration_seconds`
+</Heading>
+
+<Paragraph id="lQac53WwhLv0nLcltiSHZX">
+  `play_sessions` 里有两个时长字段，含义不同，必须区分清楚：
+</Paragraph>
+
+<Table id="BhV97v6FOweo5yf9eFvsoi" readonly rowHeader>
+  <TableRow id="8HBtPBPo9NPgH959uGGeMT">
+    <TableCell id="ctc1_WyJCaFY5N3Y2Rk93ZW81eWY5ZUZ2c29pIiwiOEhCdFBCUG85TlBnSDk1OXVHR2VNVCIsImR1b0h1UndZUFFFVGg4Sk9vOGo5U0siXQ_cell">
+      <Paragraph id="ctc1_WyJCaFY5N3Y2Rk93ZW81eWY5ZUZ2c29pIiwiOEhCdFBCUG85TlBnSDk1OXVHR2VNVCIsImR1b0h1UndZUFFFVGg4Sk9vOGo5U0siXQ">
+        字段
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJCaFY5N3Y2Rk93ZW81eWY5ZUZ2c29pIiwiOEhCdFBCUG85TlBnSDk1OXVHR2VNVCIsIjNLMVBpUkNEYWxhTmhvemJsVm84dU0iXQ_cell">
+      <Paragraph id="ctc1_WyJCaFY5N3Y2Rk93ZW81eWY5ZUZ2c29pIiwiOEhCdFBCUG85TlBnSDk1OXVHR2VNVCIsIjNLMVBpUkNEYWxhTmhvemJsVm84dU0iXQ">
+        含义
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJCaFY5N3Y2Rk93ZW81eWY5ZUZ2c29pIiwiOEhCdFBCUG85TlBnSDk1OXVHR2VNVCIsImpjWDd3SENSNmVTdnBnM09yd1F5UksiXQ_cell">
+      <Paragraph id="ctc1_WyJCaFY5N3Y2Rk93ZW81eWY5ZUZ2c29pIiwiOEhCdFBCUG85TlBnSDk1OXVHR2VNVCIsImpjWDd3SENSNmVTdnBnM09yd1F5UksiXQ">
+        用途
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="y2uGOuF8GV6ZRLsg7HxZxh">
+    <TableCell id="ctc1_WyJCaFY5N3Y2Rk93ZW81eWY5ZUZ2c29pIiwieTJ1R091RjhHVjZaUkxzZzdIeFp4aCIsImR1b0h1UndZUFFFVGg4Sk9vOGo5U0siXQ_cell">
+      <Paragraph id="ctc1_WyJCaFY5N3Y2Rk93ZW81eWY5ZUZ2c29pIiwieTJ1R091RjhHVjZaUkxzZzdIeFp4aCIsImR1b0h1UndZUFFFVGg4Sk9vOGo5U0siXQ">
+        `duration_seconds`
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJCaFY5N3Y2Rk93ZW81eWY5ZUZ2c29pIiwieTJ1R091RjhHVjZaUkxzZzdIeFp4aCIsIjNLMVBpUkNEYWxhTmhvemJsVm84dU0iXQ_cell">
+      <Paragraph id="ctc1_WyJCaFY5N3Y2Rk93ZW81eWY5ZUZ2c29pIiwieTJ1R091RjhHVjZaUkxzZzdIeFp4aCIsIjNLMVBpUkNEYWxhTmhvemJsVm84dU0iXQ">
+        结算时写入的<Mark bold>最终时长</Mark>（无偏中断时间）
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJCaFY5N3Y2Rk93ZW81eWY5ZUZ2c29pIiwieTJ1R091RjhHVjZaUkxzZzdIeFp4aCIsImpjWDd3SENSNmVTdnBnM09yd1F5UksiXQ_cell">
+      <Paragraph id="ctc1_WyJCaFY5N3Y2Rk93ZW81eWY5ZUZ2c29pIiwieTJ1R091RjhHVjZaUkxzZzdIeFp4aCIsImpjWDd3SENSNmVTdnBnM09yd1F5UksiXQ">
+        <Mark bold>统计唯一口径</Mark>
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="VENgI3DtktJGV83lgJVocl">
+    <TableCell id="ctc1_WyJCaFY5N3Y2Rk93ZW81eWY5ZUZ2c29pIiwiVkVOZ0kzRHRrdEpHVjgzbGdKVm9jbCIsImR1b0h1UndZUFFFVGg4Sk9vOGo5U0siXQ_cell">
+      <Paragraph id="ctc1_WyJCaFY5N3Y2Rk93ZW81eWY5ZUZ2c29pIiwiVkVOZ0kzRHRrdEpHVjgzbGdKVm9jbCIsImR1b0h1UndZUFFFVGg4Sk9vOGo5U0siXQ">
+        `tracked_seconds`
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJCaFY5N3Y2Rk93ZW81eWY5ZUZ2c29pIiwiVkVOZ0kzRHRrdEpHVjgzbGdKVm9jbCIsIjNLMVBpUkNEYWxhTmhvemJsVm84dU0iXQ_cell">
+      <Paragraph id="ctc1_WyJCaFY5N3Y2Rk93ZW81eWY5ZUZ2c29pIiwiVkVOZ0kzRHRrdEpHVjgzbGdKVm9jbCIsIjNLMVBpUkNEYWxhTmhvemJsVm84dU0iXQ">
+        每 10 秒心跳写入的最新快照
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJCaFY5N3Y2Rk93ZW81eWY5ZUZ2c29pIiwiVkVOZ0kzRHRrdEpHVjgzbGdKVm9jbCIsImpjWDd3SENSNmVTdnBnM09yd1F5UksiXQ_cell">
+      <Paragraph id="ctc1_WyJCaFY5N3Y2Rk93ZW81eWY5ZUZ2c29pIiwiVkVOZ0kzRHRrdEpHVjgzbGdKVm9jbCIsImpjWDd3SENSNmVTdnBnM09yd1F5UksiXQ">
+        崩溃恢复依据；`running` 会话的实时展示
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+</Table>
+
+<BulletedList id="2vH8bHIgpeHGTt7cLMzS5E">
+  统计、排行、单次最长一律用 `duration_seconds`。
+</BulletedList>
+
+<BulletedList id="bU9tYlURYeDvJetuZhG3Hw">
+  `status = 'running'` 的会话<Mark bold>不进入历史统计</Mark>（尚未结算）；实时数字单独由 tick 提供。
+</BulletedList>
+
+<Paragraph id="oscGlVGopPgdD49eIgqp36">
+  <Mark bold>推论一</Mark>：`ended_at - started_at` <Mark bold>不等于</Mark> `duration_seconds`。\
+  前者是墙钟跨度，后者不含休眠。会话历史中两者分别展示，差值超过 120 秒时补一行\
+  「期间休眠 / 待机约 X」，否则用户会认为数据算错了。
+</Paragraph>
+
+<Paragraph id="AofBvUb4aJfdyYcCMG2wD4">
+  <Mark bold>推论二</Mark>：任何写 `duration_seconds` 的路径都会影响累计值。手动修正必须走 ADR-26 的差值回写。
+</Paragraph>
+
+<Heading id="b17Ck3H2zUaIXZ7469cEvJ" level="3">
+  ADR-21 聚合在 Rust 侧完成，不依赖 SQLite 时区修饰符
+</Heading>
+
+<Paragraph id="gQkS6LBnTtlmcsKp2twNxz">
+  候选方案：
+</Paragraph>
+
+<Table id="6mQNbm7PL5s8EgKt8grfzs" readonly rowHeader>
+  <TableRow id="LRKtU2pgcXCaLU9gGpdNbC">
+    <TableCell id="ctc1_WyI2bVFOYm03UEw1czhFZ0t0OGdyZnpzIiwiTFJLdFUycGdjWENhTFU5Z0dwZE5iQyIsIk1jczZzNnVMdVhoTVhSVjRpNWV1bWEiXQ_cell">
+      <Paragraph id="ctc1_WyI2bVFOYm03UEw1czhFZ0t0OGdyZnpzIiwiTFJLdFUycGdjWENhTFU5Z0dwZE5iQyIsIk1jczZzNnVMdVhoTVhSVjRpNWV1bWEiXQ">
+        方案
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyI2bVFOYm03UEw1czhFZ0t0OGdyZnpzIiwiTFJLdFUycGdjWENhTFU5Z0dwZE5iQyIsIk1tUlhPZTU5ZEdybUpSRHNFWGM5NnoiXQ_cell">
+      <Paragraph id="ctc1_WyI2bVFOYm03UEw1czhFZ0t0OGdyZnpzIiwiTFJLdFUycGdjWENhTFU5Z0dwZE5iQyIsIk1tUlhPZTU5ZEdybUpSRHNFWGM5NnoiXQ">
+        问题
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="3R9c3arisFKhv0QI8IqNyj">
+    <TableCell id="ctc1_WyI2bVFOYm03UEw1czhFZ0t0OGdyZnpzIiwiM1I5YzNhcmlzRktodjBRSThJcU55aiIsIk1jczZzNnVMdVhoTVhSVjRpNWV1bWEiXQ_cell">
+      <Paragraph id="ctc1_WyI2bVFOYm03UEw1czhFZ0t0OGdyZnpzIiwiM1I5YzNhcmlzRktodjBRSThJcU55aiIsIk1jczZzNnVMdVhoTVhSVjRpNWV1bWEiXQ">
+        `SELECT date(started_at, 'localtime') ... GROUP BY 1`
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyI2bVFOYm03UEw1czhFZ0t0OGdyZnpzIiwiM1I5YzNhcmlzRktodjBRSThJcU55aiIsIk1tUlhPZTU5ZEdybUpSRHNFWGM5NnoiXQ_cell">
+      <Paragraph id="ctc1_WyI2bVFOYm03UEw1czhFZ0t0OGdyZnpzIiwiM1I5YzNhcmlzRktodjBRSThJcU55aiIsIk1tUlhPZTU5ZEdybUpSRHNFWGM5NnoiXQ">
+        依赖 SQLite 对 `...Z` 后缀与时区修饰符的解析行为，跨 SQLite 版本有差异；且无法单测
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="kqnXZuuNpVQErVMpeebT9N">
+    <TableCell id="ctc1_WyI2bVFOYm03UEw1czhFZ0t0OGdyZnpzIiwia3FuWFp1dU5wVlFFclZNcGVlYlQ5TiIsIk1jczZzNnVMdVhoTVhSVjRpNWV1bWEiXQ_cell">
+      <Paragraph id="ctc1_WyI2bVFOYm03UEw1czhFZ0t0OGdyZnpzIiwia3FuWFp1dU5wVlFFclZNcGVlYlQ5TiIsIk1jczZzNnVMdVhoTVhSVjRpNWV1bWEiXQ">
+        取出会话行，Rust 侧按本地日期归组
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyI2bVFOYm03UEw1czhFZ0t0OGdyZnpzIiwia3FuWFp1dU5wVlFFclZNcGVlYlQ5TiIsIk1tUlhPZTU5ZEdybUpSRHNFWGM5NnoiXQ_cell">
+      <Paragraph id="ctc1_WyI2bVFOYm03UEw1czhFZ0t0OGdyZnpzIiwia3FuWFp1dU5wVlFFclZNcGVlYlQ5TiIsIk1tUlhPZTU5ZEdybUpSRHNFWGM5NnoiXQ">
+        数据量可控（见下），逻辑纯函数、可单测
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+</Table>
+
+<Paragraph id="JfLiKcNAcb3lpYtIr36rsJ">
+  <Mark bold>决策</Mark>：SQL 只做粗筛（`WHERE started_at >= ?1`），归组、求和、区间裁剪全部在 Rust 完成。
+</Paragraph>
+
+<BulletedList id="Dp1zqzqnKG4yOyIA18nYdx">
+  聚合函数签名设计为纯函数，<Mark bold>时区偏移由调用方注入</Mark>，测试固定 +480 分钟：
+
+  <Code id="bbK8Ot6JkMpopacXwdaFrM" language="rust">
+    ```rust
+    pub fn aggregate(rows: &[SessionRow], tz_offset_minutes: i32, now_local: NaiveDate, range: StatsRange) -> PlayStats
+    ```
+  </Code>
+</BulletedList>
+
+<BulletedList id="zulxESDomprYDfVMuCrQMy">
+  数据量估算：一天 10 次会话、三年 ≈ 1.1 万行；单行约 40 字节，全量内存聚合 \< 1 MB，无性能问题。
+</BulletedList>
+
+<BulletedList id="CSHhUreRZ17pOMufi50aZl">
+  「全部」区间也只取 `duration_seconds`，不扫全表两次。
+</BulletedList>
+
+<Heading id="JXqvj1MCYu8l66UL7NgxRA" level="3">
+  ADR-22 跨零点会话整段归属 `started_at` 所在日期
+</Heading>
+
+<Paragraph id="LEM7pS4ESDbzrL3IV7tAAM">
+  例：22:10 开始、次日 01:02 结束，2h52m。
+</Paragraph>
+
+<BulletedList id="NbAE6z3J01XJef9cGWyQS6">
+  <Mark bold>决策</Mark>：整段 2h52m 计入 22:10 那一天，不拆分。
+</BulletedList>
+
+<BulletedList id="EYmdDZLg8cYwAvqPkRXsad">
+  理由：拆分需要把一次会话拆成两条，破坏「一次会话一行」的模型，也让会话历史出现\
+  无法解释的碎片；且深夜跨零点的局在感受上属于「那天晚上」。
+</BulletedList>
+
+<BulletedList id="dJI1oXHmkgEaXYa1abhool">
+  已知影响：某天的日时长可能超过 24 小时（极端情况），UI 不做上限裁剪。
+</BulletedList>
+
+<Heading id="F5ztH13xjVCVTJkfChUZv5" level="3">
+  ADR-23 「本周」以本地周一 00:00 为界
+</Heading>
+
+<BulletedList id="Lbdm9byVJnqQtAYylyrTfZ">
+  <Mark bold>本周</Mark>：本地时间本周一 00:00:00 起，至现在。不是「最近 7 天」。
+</BulletedList>
+
+<BulletedList id="vS7iqBJPGZBPk8N8kiwT1c">
+  <Mark bold>本月</Mark>：本地时间本月 1 日 00:00:00 起，至现在。
+</BulletedList>
+
+<BulletedList id="tzrVjNNvH8yM9VNKlxCJBu">
+  <Mark bold>全部</Mark>：不限起点。
+</BulletedList>
+
+<BulletedList id="P4HEljLtF565i0txdFWgo3">
+  UI 文案必须写清楚：「本周（周一起）」，避免与「近 7 天」混淆。
+</BulletedList>
+
+<Heading id="FTCaRbF50AgM7rG02aCaOt" level="3">
+  ADR-24 「最近游玩」是独立排序值，方向固定降序
+</Heading>
+
+<BulletedList id="8DA7BXssIuuJUFpyyaQwCU">
+  `GameSort` 新增 `LastPlayed`，白名单值 `lastPlayed`，列名 `last_played_at`。
+</BulletedList>
+
+<BulletedList id="MVSKDBUkwlQ7S5MKUuLjwb">
+  <Mark bold>方向固定 `desc`</Mark>：SQLite 中 `ORDER BY last_played_at DESC` 会把 `NULL` 排在最末，\
+  正好符合「从未玩过沉底」的直觉。
+</BulletedList>
+
+<BulletedList id="jWhXtKkbtRn2IxsdSVw1TZ">
+  <Mark bold>前端在选择「最近游玩」时把方向控件置为不可用并隐藏</Mark>，避免用户切到 `asc` 后\
+  看到「从未玩过」全部涌到最前（语义错误，不是 bug 但会误导）。
+</BulletedList>
+
+<BulletedList id="Q0JUgRdXVwNMgdlPaLoUgX">
+  <Mark bold>不覆盖自定义顺序</Mark>：`sort_order` 列与 `custom` 枚举完全不动。切到 `lastPlayed` 是一次\
+  视图切换，切回 `custom` 时拖拽顺序原样保留（列值未被触碰）。
+</BulletedList>
+
+<BulletedList id="rT7eF0rx9Lca0STKomwJQv">
+  兜底：若 API 被直接调用传 `asc`，结果按升序返回属可接受行为，不做特殊处理。
+</BulletedList>
+
+<Heading id="NqimvDMom7IHwoJRrvVTww" level="3">
+  ADR-25 手动补记使用 `origin = 'manual'`，不伪造进程信息
+</Heading>
+
+<Paragraph id="HMVKwA25b5GoyLZwVjdjCZ">
+  现状 `play_sessions` 有 `process_id` / `process_start_identity` 两个 `NOT NULL` 字段，\
+  手动补记没有真实进程可填。两种做法：
+</Paragraph>
+
+<Table id="2TeQyqWhqWKIYCCO9hGmvL" readonly rowHeader>
+  <TableRow id="74WTxybU814R8QctdTNOiq">
+    <TableCell id="ctc1_WyIyVGVReXFXaHFXS0lZQ0NPOWhHbXZMIiwiNzRXVHh5YlU4MTRSOFFjdGRUTk9pcSIsIjlBMnlhelFpejdlNGFieHlJc3dTSGwiXQ_cell">
+      <Paragraph id="ctc1_WyIyVGVReXFXaHFXS0lZQ0NPOWhHbXZMIiwiNzRXVHh5YlU4MTRSOFFjdGRUTk9pcSIsIjlBMnlhelFpejdlNGFieHlJc3dTSGwiXQ">
+        方案
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyIyVGVReXFXaHFXS0lZQ0NPOWhHbXZMIiwiNzRXVHh5YlU4MTRSOFFjdGRUTk9pcSIsInpQc3hsczc0VVR0ZjhXdjZDWVQ4WkYiXQ_cell">
+      <Paragraph id="ctc1_WyIyVGVReXFXaHFXS0lZQ0NPOWhHbXZMIiwiNzRXVHh5YlU4MTRSOFFjdGRUTk9pcSIsInpQc3hsczc0VVR0ZjhXdjZDWVQ4WkYiXQ">
+        评价
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="HDAGbsG2LcLUK73N8CINJY">
+    <TableCell id="ctc1_WyIyVGVReXFXaHFXS0lZQ0NPOWhHbXZMIiwiSERBR2JzRzJMY0xVSzczTjhDSU5KWSIsIjlBMnlhelFpejdlNGFieHlJc3dTSGwiXQ_cell">
+      <Paragraph id="ctc1_WyIyVGVReXFXaHFXS0lZQ0NPOWhHbXZMIiwiSERBR2JzRzJMY0xVSzczTjhDSU5KWSIsIjlBMnlhelFpejdlNGFieHlJc3dTSGwiXQ">
+        填 `process_id = 0`、identity = `'manual'`，靠魔法值识别
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyIyVGVReXFXaHFXS0lZQ0NPOWhHbXZMIiwiSERBR2JzRzJMY0xVSzczTjhDSU5KWSIsInpQc3hsczc0VVR0ZjhXdjZDWVQ4WkYiXQ_cell">
+      <Paragraph id="ctc1_WyIyVGVReXFXaHFXS0lZQ0NPOWhHbXZMIiwiSERBR2JzRzJMY0xVSzczTjhDSU5KWSIsInpQc3hsczc0VVR0ZjhXdjZDWVQ4WkYiXQ">
+        隐式约定，日后必然误读
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="S9y0pBWhPvossskkqkmvU2">
+    <TableCell id="ctc1_WyIyVGVReXFXaHFXS0lZQ0NPOWhHbXZMIiwiUzl5MHBCV2hQdm9zc3Nra3FrbXZVMiIsIjlBMnlhelFpejdlNGFieHlJc3dTSGwiXQ_cell">
+      <Paragraph id="ctc1_WyIyVGVReXFXaHFXS0lZQ0NPOWhHbXZMIiwiUzl5MHBCV2hQdm9zc3Nra3FrbXZVMiIsIjlBMnlhelFpejdlNGFieHlJc3dTSGwiXQ">
+        迁移新增 `origin TEXT NOT NULL DEFAULT 'app' CHECK (origin IN ('app','manual'))`
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyIyVGVReXFXaHFXS0lZQ0NPOWhHbXZMIiwiUzl5MHBCV2hQdm9zc3Nra3FrbXZVMiIsInpQc3hsczc0VVR0ZjhXdjZDWVQ4WkYiXQ_cell">
+      <Paragraph id="ctc1_WyIyVGVReXFXaHFXS0lZQ0NPOWhHbXZMIiwiUzl5MHBCV2hQdm9zc3Nra3FrbXZVMiIsInpQc3hsczc0VVR0ZjhXdjZDWVQ4WkYiXQ">
+        显式语义，可统计、可筛选；存量行自动回填 `app`
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+</Table>
+
+<Paragraph id="XwRIoviunTihokn1eqhYr6">
+  <Mark bold>决策</Mark>：采用新增列。`process_id = 0`、`process_start_identity = 'manual'` 仅作占位，\
+  文档与代码注释都写明「对 manual 记录无意义」。
+</Paragraph>
+
+<Heading id="5innxID136nyjZciZivCJA" level="3">
+  ADR-26 修正 / 删除会话必须同事务回写累计值
+</Heading>
+
+<Paragraph id="9XwUSK5hqMfowV3c3HyoJM">
+  `games.total_play_seconds` 是 `SUM(duration_seconds)` 的物化缓存，因此：
+</Paragraph>
+
+<Code id="GN3cc6OYtpIUIAIIRTqcXE">
+  ```
+  delta = 新时长 - 旧时长            // 删除时 delta = -旧时长
+  UPDATE play_sessions ...
+  UPDATE games SET total_play_seconds = total_play_seconds + delta WHERE id = ?
+  ```
+</Code>
+
+<Paragraph id="29BGB4BiE184VnfRRfkNDu">
+  必须在 `Db::with_tx` 内完成，否则会出现「会话改了、累计没改」的漂移。
+</Paragraph>
+
+<Paragraph id="jGP8DUDjhYk6T0dEkh2NDO">
+  <Mark bold>约束</Mark>：
+</Paragraph>
+
+<BulletedList id="QWvLfHoaS4eMMt2O6qDCCq">
+  新值夹到 `>= 0`；回写后若 `total_play_seconds + delta < 0`，拒绝操作并返回\
+  `InvalidArgument`（说明账目已不一致，需先跑一致性校验）。
+</BulletedList>
+
+<BulletedList id="bib8rLQ1q95PVKWF8qpqOh">
+  删除会话后，若它是该游戏<Mark bold>最后一次</Mark>会话，重算：
+
+  <Code id="GnuUJqMycsxeiIP3ZZxZYh" language="sql">
+    ```sql
+    UPDATE games SET last_played_at = (
+      SELECT MAX(ended_at) FROM play_sessions WHERE game_id = ?1 AND status != 'running'
+    ) WHERE id = ?1
+    ```
+  </Code>
+</BulletedList>
+
+<BulletedList id="tVxz4YxEiqyOHhMlTTX6B3">
+  只允许修改 / 删除 `status != 'running'` 的会话；`running` 会话由追踪器持有，\
+  前端只提供「停止计时」。
+</BulletedList>
+
+<Heading id="IdMiRh33Q0uaidsBeYKO8r" level="3">
+  ADR-27 统计页是第三个页面，不是弹窗
+</Heading>
+
+<BulletedList id="cVylVWBG0YxWYbA9OOJlSk">
+  现状 `App.tsx` 的 `type Page = "library" | "settings"`。
+</BulletedList>
+
+<BulletedList id="1dH9YCX8CUSopALVeuXiuK">
+  统计页改为 `"library" | "stats" | "settings"`，从库页工具条进入，`onBack` 返回。
+</BulletedList>
+
+<BulletedList id="MTC3tzLBuKs9kTq6sW0gqA">
+  理由：弹窗承载不下「总览 + 趋势 + 排行 + 热力图」，且手柄导航需要稳定的返回层级。
+</BulletedList>
+
+<BulletedList id="ewMvkM7MRK5c7uwZOdKAhF">
+  会话历史<Mark bold>不独立成页</Mark>，放在 `GameDetailDialog` 内做可折叠区块 —— 它是单款游戏的详情，\
+  与统计页是「总览 → 下钻」关系。
+</BulletedList>
+
+<Heading id="Dl1kzJuockiQ6MIEhszJxw" level="2">
+  4. 数据模型变更
+</Heading>
+
+<Heading id="8JftvUjghVZ4ciyTyYsnWh" level="3">
+  4.1 迁移 0003
+</Heading>
+
+<Code id="VLG6WJKMI2JDOmGeKrjwOo" language="sql">
+  ```sql
+  -- 会话来源：区分应用计时与手动补记（见 ADR-25）
+  ALTER TABLE play_sessions
+    ADD COLUMN origin TEXT NOT NULL DEFAULT 'app'
+    CHECK (origin IN ('app', 'manual'));
+
+  -- 统计页按时间区间取数，走 (status, started_at) 比 (game_id, started_at) 更贴合查询
+  CREATE INDEX idx_sessions_started ON play_sessions (started_at);
+  ```
+</Code>
+
+<BulletedList id="8iUQ9k2RLAqyr9BltHjN1N">
+  `ALTER TABLE ... ADD COLUMN` 带 `DEFAULT` 对存量行安全，SQLite 会回填。
+</BulletedList>
+
+<BulletedList id="OQCRfU7SwdI5aLcip5GMQT">
+  索引只服务于「全库按时间取数」；单游戏历史仍走已有的 `idx_sessions_game`。
+</BulletedList>
+
+<Heading id="4au22n2Vywahjj4vAxK1K7" level="3">
+  4.2 `models::PlaySession`
+</Heading>
+
+<Paragraph id="UmuylBS3PIQFM1Lbld60Qg">
+  新增字段 `origin: String`，并同步 `COLUMNS` 常量与 `from_row`。\
+  `Serialize` 输出 camelCase，前端类型加 `origin: "app" | "manual"`。
+</Paragraph>
+
+<Heading id="qgVg9Fqei9dYwIEYcpsJoe" level="3">
+  4.3 不改动的部分
+</Heading>
+
+<BulletedList id="BHryFmi9zdUpeuYuFdh3uQ">
+  `games` 表结构不变（`total_play_seconds` / `last_played_at` 已够用）。
+</BulletedList>
+
+<BulletedList id="on09LQDKB2b7YfI5ccoA5t">
+  `idx_sessions_single_running` 保持不变；手动补记写入 `status = 'completed'`，不触发该约束。
+</BulletedList>
+
+<Heading id="tq79zoDgrBHgZtGrb8H5d8" level="2">
+  5. 接口契约
+</Heading>
+
+<Heading id="FMTANtsHqgTVyBVEuQjwXR" level="3">
+  5.1 新增命令（5 个）
+</Heading>
+
+<Table id="AJaIlnVq4o1Fn9lqSO4oSc" readonly rowHeader>
+  <TableRow id="jECARia5fCSDiw39T9fvTT">
+    <TableCell id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwiakVDQVJpYTVmQ1NEaXczOVQ5ZnZUVCIsImZLY1dkZWpCbHV3c3pKSzREQlZIT1QiXQ_cell">
+      <Paragraph id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwiakVDQVJpYTVmQ1NEaXczOVQ5ZnZUVCIsImZLY1dkZWpCbHV3c3pKSzREQlZIT1QiXQ">
+        命令
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwiakVDQVJpYTVmQ1NEaXczOVQ5ZnZUVCIsIlB1bUYzTlVvdUZjc2JvclhBYVlTVUoiXQ_cell">
+      <Paragraph id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwiakVDQVJpYTVmQ1NEaXczOVQ5ZnZUVCIsIlB1bUYzTlVvdUZjc2JvclhBYVlTVUoiXQ">
+        参数
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwiakVDQVJpYTVmQ1NEaXczOVQ5ZnZUVCIsIlhnUTBiWVhmU29jWFZyUWREUnZrdEciXQ_cell">
+      <Paragraph id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwiakVDQVJpYTVmQ1NEaXczOVQ5ZnZUVCIsIlhnUTBiWVhmU29jWFZyUWREUnZrdEciXQ">
+        返回
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwiakVDQVJpYTVmQ1NEaXczOVQ5ZnZUVCIsIk9ZWHF2MmVHUlVzUmhMdGNmdkxLVG8iXQ_cell">
+      <Paragraph id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwiakVDQVJpYTVmQ1NEaXczOVQ5ZnZUVCIsIk9ZWHF2MmVHUlVzUmhMdGNmdkxLVG8iXQ">
+        说明
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="kJFM22xMdu7lxP9nbzjmnL">
+    <TableCell id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwia0pGTTIyeE1kdTdseFA5bmJ6am1uTCIsImZLY1dkZWpCbHV3c3pKSzREQlZIT1QiXQ_cell">
+      <Paragraph id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwia0pGTTIyeE1kdTdseFA5bmJ6am1uTCIsImZLY1dkZWpCbHV3c3pKSzREQlZIT1QiXQ">
+        `get_play_stats`
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwia0pGTTIyeE1kdTdseFA5bmJ6am1uTCIsIlB1bUYzTlVvdUZjc2JvclhBYVlTVUoiXQ_cell">
+      <Paragraph id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwia0pGTTIyeE1kdTdseFA5bmJ6am1uTCIsIlB1bUYzTlVvdUZjc2JvclhBYVlTVUoiXQ">
+        `range: "week" ``| "month" ``| "all"`
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwia0pGTTIyeE1kdTdseFA5bmJ6am1uTCIsIlhnUTBiWVhmU29jWFZyUWREUnZrdEciXQ_cell">
+      <Paragraph id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwia0pGTTIyeE1kdTdseFA5bmJ6am1uTCIsIlhnUTBiWVhmU29jWFZyUWREUnZrdEciXQ">
+        `PlayStats`
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwia0pGTTIyeE1kdTdseFA5bmJ6am1uTCIsIk9ZWHF2MmVHUlVzUmhMdGNmdkxLVG8iXQ_cell">
+      <Paragraph id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwia0pGTTIyeE1kdTdseFA5bmJ6am1uTCIsIk9ZWHF2MmVHUlVzUmhMdGNmdkxLVG8iXQ">
+        统计页主查询
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="y32EhXCWObVHcTcVkmn2IV">
+    <TableCell id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwieTMyRWhYQ1dPYlZIY1RjVmttbjJJViIsImZLY1dkZWpCbHV3c3pKSzREQlZIT1QiXQ_cell">
+      <Paragraph id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwieTMyRWhYQ1dPYlZIY1RjVmttbjJJViIsImZLY1dkZWpCbHV3c3pKSzREQlZIT1QiXQ">
+        `list_game_sessions`
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwieTMyRWhYQ1dPYlZIY1RjVmttbjJJViIsIlB1bUYzTlVvdUZjc2JvclhBYVlTVUoiXQ_cell">
+      <Paragraph id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwieTMyRWhYQ1dPYlZIY1RjVmttbjJJViIsIlB1bUYzTlVvdUZjc2JvclhBYVlTVUoiXQ">
+        `gameId: string, limit?: number`
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwieTMyRWhYQ1dPYlZIY1RjVmttbjJJViIsIlhnUTBiWVhmU29jWFZyUWREUnZrdEciXQ_cell">
+      <Paragraph id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwieTMyRWhYQ1dPYlZIY1RjVmttbjJJViIsIlhnUTBiWVhmU29jWFZyUWREUnZrdEciXQ">
+        `GameSessionDto[]`
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwieTMyRWhYQ1dPYlZIY1RjVmttbjJJViIsIk9ZWHF2MmVHUlVzUmhMdGNmdkxLVG8iXQ_cell">
+      <Paragraph id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwieTMyRWhYQ1dPYlZIY1RjVmttbjJJViIsIk9ZWHF2MmVHUlVzUmhMdGNmdkxLVG8iXQ">
+        默认 20，上限 200
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="GUfG0bqxTZQ4XZWKyDdbP9">
+    <TableCell id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwiR1VmRzBicXhUWlE0WFpXS3lEZGJQOSIsImZLY1dkZWpCbHV3c3pKSzREQlZIT1QiXQ_cell">
+      <Paragraph id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwiR1VmRzBicXhUWlE0WFpXS3lEZGJQOSIsImZLY1dkZWpCbHV3c3pKSzREQlZIT1QiXQ">
+        `add_manual_session`
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwiR1VmRzBicXhUWlE0WFpXS3lEZGJQOSIsIlB1bUYzTlVvdUZjc2JvclhBYVlTVUoiXQ_cell">
+      <Paragraph id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwiR1VmRzBicXhUWlE0WFpXS3lEZGJQOSIsIlB1bUYzTlVvdUZjc2JvclhBYVlTVUoiXQ">
+        `gameId: string, startedAt: string, durationSeconds: number`
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwiR1VmRzBicXhUWlE0WFpXS3lEZGJQOSIsIlhnUTBiWVhmU29jWFZyUWREUnZrdEciXQ_cell">
+      <Paragraph id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwiR1VmRzBicXhUWlE0WFpXS3lEZGJQOSIsIlhnUTBiWVhmU29jWFZyUWREUnZrdEciXQ">
+        `GameSessionDto`
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwiR1VmRzBicXhUWlE0WFpXS3lEZGJQOSIsIk9ZWHF2MmVHUlVzUmhMdGNmdkxLVG8iXQ_cell">
+      <Paragraph id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwiR1VmRzBicXhUWlE0WFpXS3lEZGJQOSIsIk9ZWHF2MmVHUlVzUmhMdGNmdkxLVG8iXQ">
+        手动补记
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="ZIuTXmIczF5lMr66UL5yAo">
+    <TableCell id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwiWkl1VFhtSWN6RjVsTXI2NlVMNXlBbyIsImZLY1dkZWpCbHV3c3pKSzREQlZIT1QiXQ_cell">
+      <Paragraph id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwiWkl1VFhtSWN6RjVsTXI2NlVMNXlBbyIsImZLY1dkZWpCbHV3c3pKSzREQlZIT1QiXQ">
+        `update_session_duration`
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwiWkl1VFhtSWN6RjVsTXI2NlVMNXlBbyIsIlB1bUYzTlVvdUZjc2JvclhBYVlTVUoiXQ_cell">
+      <Paragraph id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwiWkl1VFhtSWN6RjVsTXI2NlVMNXlBbyIsIlB1bUYzTlVvdUZjc2JvclhBYVlTVUoiXQ">
+        `sessionId: string, durationSeconds: number`
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwiWkl1VFhtSWN6RjVsTXI2NlVMNXlBbyIsIlhnUTBiWVhmU29jWFZyUWREUnZrdEciXQ_cell">
+      <Paragraph id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwiWkl1VFhtSWN6RjVsTXI2NlVMNXlBbyIsIlhnUTBiWVhmU29jWFZyUWREUnZrdEciXQ">
+        `GameSessionDto`
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwiWkl1VFhtSWN6RjVsTXI2NlVMNXlBbyIsIk9ZWHF2MmVHUlVzUmhMdGNmdkxLVG8iXQ_cell">
+      <Paragraph id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwiWkl1VFhtSWN6RjVsTXI2NlVMNXlBbyIsIk9ZWHF2MmVHUlVzUmhMdGNmdkxLVG8iXQ">
+        改时长
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="6AMz6ix31FHRXNpmn9zed5">
+    <TableCell id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwiNkFNejZpeDMxRkhSWE5wbW45emVkNSIsImZLY1dkZWpCbHV3c3pKSzREQlZIT1QiXQ_cell">
+      <Paragraph id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwiNkFNejZpeDMxRkhSWE5wbW45emVkNSIsImZLY1dkZWpCbHV3c3pKSzREQlZIT1QiXQ">
+        `delete_session`
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwiNkFNejZpeDMxRkhSWE5wbW45emVkNSIsIlB1bUYzTlVvdUZjc2JvclhBYVlTVUoiXQ_cell">
+      <Paragraph id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwiNkFNejZpeDMxRkhSWE5wbW45emVkNSIsIlB1bUYzTlVvdUZjc2JvclhBYVlTVUoiXQ">
+        `sessionId: string`
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwiNkFNejZpeDMxRkhSWE5wbW45emVkNSIsIlhnUTBiWVhmU29jWFZyUWREUnZrdEciXQ_cell">
+      <Paragraph id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwiNkFNejZpeDMxRkhSWE5wbW45emVkNSIsIlhnUTBiWVhmU29jWFZyUWREUnZrdEciXQ">
+        `DeleteSessionResult`
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwiNkFNejZpeDMxRkhSWE5wbW45emVkNSIsIk9ZWHF2MmVHUlVzUmhMdGNmdkxLVG8iXQ_cell">
+      <Paragraph id="ctc1_WyJBSmFJbG5WcTRvMUZuOWxxU080b1NjIiwiNkFNejZpeDMxRkhSWE5wbW45emVkNSIsIk9ZWHF2MmVHUlVzUmhMdGNmdkxLVG8iXQ">
+        删会话并回写累计
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+</Table>
+
+<Heading id="JhI7NOc8rf5P1utFNscYl8" level="3">
+  5.2 扩展命令（1 个）
+</Heading>
+
+<Paragraph id="mTxBuYcUc5zQBZFDOepq1C">
+  `list_games` / `search_games` 的 `sort` 参数新增白名单值 `lastPlayed`（见 ADR-24），\
+  其余参数与返回不变。<Mark bold>命令数量与名称不变</Mark>。
+</Paragraph>
+
+<Heading id="dXeRRBe4LutV9FadqIwSQr" level="3">
+  5.3 DTO 定义（Rust → TS 一一对应）
+</Heading>
+
+<Code id="he2SyRFAoq8xPAQmQwcv6C" language="rust">
+  ```rust
+  #[derive(Serialize)] #[serde(rename_all = "camelCase")]
+  pub struct PlayStats {
+      pub range: String,                  // "week" | "month" | "all"
+      pub total_seconds: i64,             // 区间内总时长
+      pub game_count: i64,                // 区间内有会话的游戏数
+      pub session_count: i64,             // 区间内会话数
+      pub longest_session_seconds: i64,   // 单次最长
+      pub daily: Vec<DailyPoint>,         // 按本地日期升序，无会话的日期补 0
+      pub top_games: Vec<TopGame>,        // 最多 5，按时长降序
+      pub library_total_seconds: i64,     // 全库累计（"全部"时为总数）
+  }
+
+  pub struct DailyPoint { pub date: String /* YYYY-MM-DD 本地 */, pub seconds: i64, pub sessions: i64 }
+  pub struct TopGame   { pub game_id: String, pub name: String, pub seconds: i64, pub sessions: i64 }
+
+  pub struct GameSessionDto {
+      pub id: String, pub game_id: String,
+      pub started_at: String, pub ended_at: Option<String>,
+      pub duration_seconds: i64,
+      pub wall_clock_seconds: i64,        // ended_at - started_at，仅展示（ADR-20）
+      pub status: String,                 // completed | interrupted | running
+      pub origin: String,                 // app | manual
+  }
+  ```
+</Code>
+
+<BulletedList id="6whXawqaP5jPZItf3ySwZ1">
+  `daily` 的长度由区间决定：`week` = 7 天（周一起），`month` = 当月 1 日至今，\
+  `all` = 从最早会话到今天的每日（最多截断到最近 365 天，避免极端数据把图拉爆）。
+</BulletedList>
+
+<BulletedList id="zOguSQYzs9kNh51z3p9BtV">
+  `wallClockSeconds` 由后端计算，避免前端重复解析时间与时区。
+</BulletedList>
+
+<Heading id="61OjpTza7tkYjIUdZ1xvD1" level="3">
+  5.4 错误契约
+</Heading>
+
+<Paragraph id="cX4895HfNOEgGsFzdiMva7">
+  沿用现有 `AppErrorCode`，不新增枚举值：
+</Paragraph>
+
+<Table id="pnMKNbOzhtQ6VN5MFDeXHN" readonly rowHeader>
+  <TableRow id="sMbX0MstROerIFO6TkcnSs">
+    <TableCell id="ctc1_WyJwbk1LTmJPemh0UTZWTjVNRkRlWEhOIiwic01iWDBNc3RST2VySUZPNlRrY25TcyIsIkRuSnoybXU5TTBYU09IR1M0UGxxdjgiXQ_cell">
+      <Paragraph id="ctc1_WyJwbk1LTmJPemh0UTZWTjVNRkRlWEhOIiwic01iWDBNc3RST2VySUZPNlRrY25TcyIsIkRuSnoybXU5TTBYU09IR1M0UGxxdjgiXQ">
+        场景
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJwbk1LTmJPemh0UTZWTjVNRkRlWEhOIiwic01iWDBNc3RST2VySUZPNlRrY25TcyIsInRKTEp1bHl2Y0dZeDhsME1xcTVxQzgiXQ_cell">
+      <Paragraph id="ctc1_WyJwbk1LTmJPemh0UTZWTjVNRkRlWEhOIiwic01iWDBNc3RST2VySUZPNlRrY25TcyIsInRKTEp1bHl2Y0dZeDhsME1xcTVxQzgiXQ">
+        code
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJwbk1LTmJPemh0UTZWTjVNRkRlWEhOIiwic01iWDBNc3RST2VySUZPNlRrY25TcyIsIkVZbE1UeXZyOW8yU1J0anFZeEtFUnEiXQ_cell">
+      <Paragraph id="ctc1_WyJwbk1LTmJPemh0UTZWTjVNRkRlWEhOIiwic01iWDBNc3RST2VySUZPNlRrY25TcyIsIkVZbE1UeXZyOW8yU1J0anFZeEtFUnEiXQ">
+        message（面向用户）
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="c6Gcyom9etFX40q20RRhMb">
+    <TableCell id="ctc1_WyJwbk1LTmJPemh0UTZWTjVNRkRlWEhOIiwiYzZHY3lvbTlldEZYNDBxMjBSUmhNYiIsIkRuSnoybXU5TTBYU09IR1M0UGxxdjgiXQ_cell">
+      <Paragraph id="ctc1_WyJwbk1LTmJPemh0UTZWTjVNRkRlWEhOIiwiYzZHY3lvbTlldEZYNDBxMjBSUmhNYiIsIkRuSnoybXU5TTBYU09IR1M0UGxxdjgiXQ">
+        会话不存在
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJwbk1LTmJPemh0UTZWTjVNRkRlWEhOIiwiYzZHY3lvbTlldEZYNDBxMjBSUmhNYiIsInRKTEp1bHl2Y0dZeDhsME1xcTVxQzgiXQ_cell">
+      <Paragraph id="ctc1_WyJwbk1LTmJPemh0UTZWTjVNRkRlWEhOIiwiYzZHY3lvbTlldEZYNDBxMjBSUmhNYiIsInRKTEp1bHl2Y0dZeDhsME1xcTVxQzgiXQ">
+        `NotFound`
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJwbk1LTmJPemh0UTZWTjVNRkRlWEhOIiwiYzZHY3lvbTlldEZYNDBxMjBSUmhNYiIsIkVZbE1UeXZyOW8yU1J0anFZeEtFUnEiXQ_cell">
+      <Paragraph id="ctc1_WyJwbk1LTmJPemh0UTZWTjVNRkRlWEhOIiwiYzZHY3lvbTlldEZYNDBxMjBSUmhNYiIsIkVZbE1UeXZyOW8yU1J0anFZeEtFUnEiXQ">
+        找不到该会话记录
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="sHwPN5icAY58b7xEJMc8Pt">
+    <TableCell id="ctc1_WyJwbk1LTmJPemh0UTZWTjVNRkRlWEhOIiwic0h3UE41aWNBWTU4Yjd4RUpNYzhQdCIsIkRuSnoybXU5TTBYU09IR1M0UGxxdjgiXQ_cell">
+      <Paragraph id="ctc1_WyJwbk1LTmJPemh0UTZWTjVNRkRlWEhOIiwic0h3UE41aWNBWTU4Yjd4RUpNYzhQdCIsIkRuSnoybXU5TTBYU09IR1M0UGxxdjgiXQ">
+        时长非正 / 超过 24 小时 / 开始时间在未来
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJwbk1LTmJPemh0UTZWTjVNRkRlWEhOIiwic0h3UE41aWNBWTU4Yjd4RUpNYzhQdCIsInRKTEp1bHl2Y0dZeDhsME1xcTVxQzgiXQ_cell">
+      <Paragraph id="ctc1_WyJwbk1LTmJPemh0UTZWTjVNRkRlWEhOIiwic0h3UE41aWNBWTU4Yjd4RUpNYzhQdCIsInRKTEp1bHl2Y0dZeDhsME1xcTVxQzgiXQ">
+        `InvalidArgument`
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJwbk1LTmJPemh0UTZWTjVNRkRlWEhOIiwic0h3UE41aWNBWTU4Yjd4RUpNYzhQdCIsIkVZbE1UeXZyOW8yU1J0anFZeEtFUnEiXQ_cell">
+      <Paragraph id="ctc1_WyJwbk1LTmJPemh0UTZWTjVNRkRlWEhOIiwic0h3UE41aWNBWTU4Yjd4RUpNYzhQdCIsIkVZbE1UeXZyOW8yU1J0anFZeEtFUnEiXQ">
+        补记时长需在 1 分钟到 24 小时之间
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="e2lafxq56UJQQ0fJjj3eQV">
+    <TableCell id="ctc1_WyJwbk1LTmJPemh0UTZWTjVNRkRlWEhOIiwiZTJsYWZ4cTU2VUpRUTBmSmpqM2VRViIsIkRuSnoybXU5TTBYU09IR1M0UGxxdjgiXQ_cell">
+      <Paragraph id="ctc1_WyJwbk1LTmJPemh0UTZWTjVNRkRlWEhOIiwiZTJsYWZ4cTU2VUpRUTBmSmpqM2VRViIsIkRuSnoybXU5TTBYU09IR1M0UGxxdjgiXQ">
+        试图改 `running` 会话
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJwbk1LTmJPemh0UTZWTjVNRkRlWEhOIiwiZTJsYWZ4cTU2VUpRUTBmSmpqM2VRViIsInRKTEp1bHl2Y0dZeDhsME1xcTVxQzgiXQ_cell">
+      <Paragraph id="ctc1_WyJwbk1LTmJPemh0UTZWTjVNRkRlWEhOIiwiZTJsYWZ4cTU2VUpRUTBmSmpqM2VRViIsInRKTEp1bHl2Y0dZeDhsME1xcTVxQzgiXQ">
+        `InvalidArgument`
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJwbk1LTmJPemh0UTZWTjVNRkRlWEhOIiwiZTJsYWZ4cTU2VUpRUTBmSmpqM2VRViIsIkVZbE1UeXZyOW8yU1J0anFZeEtFUnEiXQ_cell">
+      <Paragraph id="ctc1_WyJwbk1LTmJPemh0UTZWTjVNRkRlWEhOIiwiZTJsYWZ4cTU2VUpRUTBmSmpqM2VRViIsIkVZbE1UeXZyOW8yU1J0anFZeEtFUnEiXQ">
+        该游戏正在计时，请先停止计时
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="q1OCmWff1cUk14KHmIxI6C">
+    <TableCell id="ctc1_WyJwbk1LTmJPemh0UTZWTjVNRkRlWEhOIiwicTFPQ21XZmYxY1VrMTRLSG1JeEk2QyIsIkRuSnoybXU5TTBYU09IR1M0UGxxdjgiXQ_cell">
+      <Paragraph id="ctc1_WyJwbk1LTmJPemh0UTZWTjVNRkRlWEhOIiwicTFPQ21XZmYxY1VrMTRLSG1JeEk2QyIsIkRuSnoybXU5TTBYU09IR1M0UGxxdjgiXQ">
+        回写导致累计值为负
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJwbk1LTmJPemh0UTZWTjVNRkRlWEhOIiwicTFPQ21XZmYxY1VrMTRLSG1JeEk2QyIsInRKTEp1bHl2Y0dZeDhsME1xcTVxQzgiXQ_cell">
+      <Paragraph id="ctc1_WyJwbk1LTmJPemh0UTZWTjVNRkRlWEhOIiwicTFPQ21XZmYxY1VrMTRLSG1JeEk2QyIsInRKTEp1bHl2Y0dZeDhsME1xcTVxQzgiXQ">
+        `InvalidArgument`
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJwbk1LTmJPemh0UTZWTjVNRkRlWEhOIiwicTFPQ21XZmYxY1VrMTRLSG1JeEk2QyIsIkVZbE1UeXZyOW8yU1J0anFZeEtFUnEiXQ_cell">
+      <Paragraph id="ctc1_WyJwbk1LTmJPemh0UTZWTjVNRkRlWEhOIiwicTFPQ21XZmYxY1VrMTRLSG1JeEk2QyIsIkVZbE1UeXZyOW8yU1J0anFZeEtFUnEiXQ">
+        累计时长与会话记录不一致，请先运行一致性校验
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="OMxvUpZEVg0fMOyvdddXoh">
+    <TableCell id="ctc1_WyJwbk1LTmJPemh0UTZWTjVNRkRlWEhOIiwiT014dlVwWkVWZzBmTU95dmRkZFhvaCIsIkRuSnoybXU5TTBYU09IR1M0UGxxdjgiXQ_cell">
+      <Paragraph id="ctc1_WyJwbk1LTmJPemh0UTZWTjVNRkRlWEhOIiwiT014dlVwWkVWZzBmTU95dmRkZFhvaCIsIkRuSnoybXU5TTBYU09IR1M0UGxxdjgiXQ">
+        数据库写入失败
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJwbk1LTmJPemh0UTZWTjVNRkRlWEhOIiwiT014dlVwWkVWZzBmTU95dmRkZFhvaCIsInRKTEp1bHl2Y0dZeDhsME1xcTVxQzgiXQ_cell">
+      <Paragraph id="ctc1_WyJwbk1LTmJPemh0UTZWTjVNRkRlWEhOIiwiT014dlVwWkVWZzBmTU95dmRkZFhvaCIsInRKTEp1bHl2Y0dZeDhsME1xcTVxQzgiXQ">
+        `DatabaseError`
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJwbk1LTmJPemh0UTZWTjVNRkRlWEhOIiwiT014dlVwWkVWZzBmTU95dmRkZFhvaCIsIkVZbE1UeXZyOW8yU1J0anFZeEtFUnEiXQ_cell">
+      <Paragraph id="ctc1_WyJwbk1LTmJPemh0UTZWTjVNRkRlWEhOIiwiT014dlVwWkVWZzBmTU95dmRkZFhvaCIsIkVZbE1UeXZyOW8yU1J0anFZeEtFUnEiXQ">
+        保存会话记录失败
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+</Table>
+
+<Heading id="TgC7oSdh1CeF4DsIZayiN0" level="3">
+  5.5 前端服务层
+</Heading>
+
+<Paragraph id="Z2aQg7hMW2sJ0zDymAOUO2">
+  `services/gameApi.ts` 追加 5 个方法，保持「组件不直接 invoke」的约定：
+</Paragraph>
+
+<Code id="6iHLHj2RcJf3hFQu5T0ZTq" language="ts">
+  ```ts
+  getPlayStats(range: StatsRange): Promise<PlayStats>
+  listGameSessions(gameId: string, limit?: number): Promise<GameSessionDto[]>
+  addManualSession(input: ManualSessionInput): Promise<GameSessionDto>
+  updateSessionDuration(sessionId: string, durationSeconds: number): Promise<GameSessionDto>
+  deleteSession(sessionId: string): Promise<DeleteSessionResult>
+  ```
+</Code>
+
+<Heading id="eVD9rhUZEhcz7xYKw9ZRDp" level="2">
+  6. 聚合算法
+</Heading>
+
+<Heading id="fCzVNL7K3dLrifZAZRQFfW" level="3">
+  6.1 输入
+</Heading>
+
+<Code id="rt4W9H7YLPi2NsxoMhmJqo" language="sql">
+  ```sql
+  SELECT id, game_id, started_at, ended_at, duration_seconds, status, origin
+  FROM play_sessions
+  WHERE status != 'running' AND started_at >= ?1
+  ORDER BY started_at ASC
+  ```
+</Code>
+
+<Paragraph id="yTlYLouXr9g2B73prymc3w">
+  `?1` 为区间起点的 UTC 字符串（`all` 传空串则不加条件）。
+</Paragraph>
+
+<Heading id="0HfjujqXVnRh0GKbO3p7E2" level="3">
+  6.2 步骤
+</Heading>
+
+<NumberedList id="EFpdRr7KfppctV1hSmCDwD">
+  解析每一行 `started_at` 为 `DateTime<Utc>`；解析失败的行<Mark bold>跳过并记 warn</Mark>，\
+  不让一条脏数据打挂整个统计页（对应铁律「单条记录损坏不得崩溃」）。
+</NumberedList>
+
+<NumberedList id="DoqxsFUPzWNeKS2PFhKrlX">
+  加固定偏移 `tz_offset_minutes` 得到本地时间，取 `.date()` 作为归属日（ADR-22）。
+</NumberedList>
+
+<NumberedList id="dZcV7DvbhVZJFE6Jm4dh7J">
+  只保留 `date >= 区间起始日` 的行；`daily` 用连续日期轴补 0（ADR-23）。
+</NumberedList>
+
+<NumberedList id="pFUAKBSwQQxjqGMN4zCH7r">
+  累加 `total_seconds` / `session_count`；按 `game_id` 聚合出 `top_games`，\
+  排序键 `(seconds desc, name asc)`，取前 5。
+</NumberedList>
+
+<NumberedList id="qSURCySPwcg4SJG7TrbIqZ">
+  `longest_session_seconds = max(duration_seconds)`，空数据为 0。
+</NumberedList>
+
+<NumberedList id="EX3eOXVKIhPOpglmS5RHWt">
+  `game_count = top_games` 的去重计数需另算（Top 5 之外的游戏也要计入），\
+  因此第四步按全量 `game_id` 聚合后再截断。
+</NumberedList>
+
+<NumberedList id="DRuuupn3GpxvWfP6KXfbDL">
+  `library_total_seconds` 单独用 `SELECT COALESCE(SUM(total_play_seconds),0) FROM games`\
+  取，避免与会话扫描重复。
+</NumberedList>
+
+<Heading id="y0tVQNGXgVQ60xT64IEAoG" level="3">
+  6.3 边界
+</Heading>
+
+<Table id="TOOsrEOwsP2rQlfRgdoHz2" readonly rowHeader>
+  <TableRow id="PBsTu2S1XBgBQhE3Rg7kLE">
+    <TableCell id="ctc1_WyJUT09zckVPd3NQMnJRbGZSZ2RvSHoyIiwiUEJzVHUyUzFYQmdCUWhFM1JnN2tMRSIsIkRDWTd5NGtaZEVuTVY4RU5IVXNjRGsiXQ_cell">
+      <Paragraph id="ctc1_WyJUT09zckVPd3NQMnJRbGZSZ2RvSHoyIiwiUEJzVHUyUzFYQmdCUWhFM1JnN2tMRSIsIkRDWTd5NGtaZEVuTVY4RU5IVXNjRGsiXQ">
+        情况
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJUT09zckVPd3NQMnJRbGZSZ2RvSHoyIiwiUEJzVHUyUzFYQmdCUWhFM1JnN2tMRSIsImVZR2hPZUFqNjBkdDR3bThpN1JoQmciXQ_cell">
+      <Paragraph id="ctc1_WyJUT09zckVPd3NQMnJRbGZSZ2RvSHoyIiwiUEJzVHUyUzFYQmdCUWhFM1JnN2tMRSIsImVZR2hPZUFqNjBkdDR3bThpN1JoQmciXQ">
+        行为
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="qIMgfQntytmy6oTWrjrN8e">
+    <TableCell id="ctc1_WyJUT09zckVPd3NQMnJRbGZSZ2RvSHoyIiwicUlNZ2ZRbnR5dG15Nm9UV3Jqck44ZSIsIkRDWTd5NGtaZEVuTVY4RU5IVXNjRGsiXQ_cell">
+      <Paragraph id="ctc1_WyJUT09zckVPd3NQMnJRbGZSZ2RvSHoyIiwicUlNZ2ZRbnR5dG15Nm9UV3Jqck44ZSIsIkRDWTd5NGtaZEVuTVY4RU5IVXNjRGsiXQ">
+        库为空
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJUT09zckVPd3NQMnJRbGZSZ2RvSHoyIiwicUlNZ2ZRbnR5dG15Nm9UV3Jqck44ZSIsImVZR2hPZUFqNjBkdDR3bThpN1JoQmciXQ_cell">
+      <Paragraph id="ctc1_WyJUT09zckVPd3NQMnJRbGZSZ2RvSHoyIiwicUlNZ2ZRbnR5dG15Nm9UV3Jqck44ZSIsImVZR2hPZUFqNjBkdDR3bThpN1JoQmciXQ">
+        `daily` 给出全 0 轴，`top_games` 空，页面走空态
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="FmpzhTBBvibHfRo1vTA0u3">
+    <TableCell id="ctc1_WyJUT09zckVPd3NQMnJRbGZSZ2RvSHoyIiwiRm1wemhUQkJ2aWJIZlJvMXZUQTB1MyIsIkRDWTd5NGtaZEVuTVY4RU5IVXNjRGsiXQ_cell">
+      <Paragraph id="ctc1_WyJUT09zckVPd3NQMnJRbGZSZ2RvSHoyIiwiRm1wemhUQkJ2aWJIZlJvMXZUQTB1MyIsIkRDWTd5NGtaZEVuTVY4RU5IVXNjRGsiXQ">
+        区间内无会话
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJUT09zckVPd3NQMnJRbGZSZ2RvSHoyIiwiRm1wemhUQkJ2aWJIZlJvMXZUQTB1MyIsImVZR2hPZUFqNjBkdDR3bThpN1JoQmciXQ_cell">
+      <Paragraph id="ctc1_WyJUT09zckVPd3NQMnJRbGZSZ2RvSHoyIiwiRm1wemhUQkJ2aWJIZlJvMXZUQTB1MyIsImVZR2hPZUFqNjBkdDR3bThpN1JoQmciXQ">
+        数值全 0，不报错，不显示「加载失败」
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="3d6XLG9jjBpKMTkjMvl4XD">
+    <TableCell id="ctc1_WyJUT09zckVPd3NQMnJRbGZSZ2RvSHoyIiwiM2Q2WExHOWpqQnBLTVRrak12bDRYRCIsIkRDWTd5NGtaZEVuTVY4RU5IVXNjRGsiXQ_cell">
+      <Paragraph id="ctc1_WyJUT09zckVPd3NQMnJRbGZSZ2RvSHoyIiwiM2Q2WExHOWpqQnBLTVRrak12bDRYRCIsIkRDWTd5NGtaZEVuTVY4RU5IVXNjRGsiXQ">
+        会话 `duration_seconds = 0`（如心跳前被杀）
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJUT09zckVPd3NQMnJRbGZSZ2RvSHoyIiwiM2Q2WExHOWpqQnBLTVRrak12bDRYRCIsImVZR2hPZUFqNjBkdDR3bThpN1JoQmciXQ_cell">
+      <Paragraph id="ctc1_WyJUT09zckVPd3NQMnJRbGZSZ2RvSHoyIiwiM2Q2WExHOWpqQnBLTVRrak12bDRYRCIsImVZR2hPZUFqNjBkdDR3bThpN1JoQmciXQ">
+        计入 `session_count`，但时长贡献 0；历史中显示「不足 1 分钟」
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="6fUH3EIxyDKvyxV5IMgO8s">
+    <TableCell id="ctc1_WyJUT09zckVPd3NQMnJRbGZSZ2RvSHoyIiwiNmZVSDNFSXh5REt2eXhWNUlNZ084cyIsIkRDWTd5NGtaZEVuTVY4RU5IVXNjRGsiXQ_cell">
+      <Paragraph id="ctc1_WyJUT09zckVPd3NQMnJRbGZSZ2RvSHoyIiwiNmZVSDNFSXh5REt2eXhWNUlNZ084cyIsIkRDWTd5NGtaZEVuTVY4RU5IVXNjRGsiXQ">
+        `ended_at` 为 `NULL` 但 `status != running`（脏数据）
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJUT09zckVPd3NQMnJRbGZSZ2RvSHoyIiwiNmZVSDNFSXh5REt2eXhWNUlNZ084cyIsImVZR2hPZUFqNjBkdDR3bThpN1JoQmciXQ_cell">
+      <Paragraph id="ctc1_WyJUT09zckVPd3NQMnJRbGZSZ2RvSHoyIiwiNmZVSDNFSXh5REt2eXhWNUlNZ084cyIsImVZR2hPZUFqNjBkdDR3bThpN1JoQmciXQ">
+        按 `started_at + duration_seconds` 兜底计算墙钟
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="Vp3uaEKhbweuxAZ6OO2HBA">
+    <TableCell id="ctc1_WyJUT09zckVPd3NQMnJRbGZSZ2RvSHoyIiwiVnAzdWFFS2hid2V1eEFaNk9PMkhCQSIsIkRDWTd5NGtaZEVuTVY4RU5IVXNjRGsiXQ_cell">
+      <Paragraph id="ctc1_WyJUT09zckVPd3NQMnJRbGZSZ2RvSHoyIiwiVnAzdWFFS2hid2V1eEFaNk9PMkhCQSIsIkRDWTd5NGtaZEVuTVY4RU5IVXNjRGsiXQ">
+        系统时区变更
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJUT09zckVPd3NQMnJRbGZSZ2RvSHoyIiwiVnAzdWFFS2hid2V1eEFaNk9PMkhCQSIsImVZR2hPZUFqNjBkdDR3bThpN1JoQmciXQ_cell">
+      <Paragraph id="ctc1_WyJUT09zckVPd3NQMnJRbGZSZ2RvSHoyIiwiVnAzdWFFS2hid2V1eEFaNk9PMkhCQSIsImVZR2hPZUFqNjBkdDR3bThpN1JoQmciXQ">
+        历史日期归属按当前时区重算，可能出现某天数字变化（见 §11）
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+</Table>
+
+<Heading id="JpcVlGNtOegQ8X5tGFZO8G" level="2">
+  7. 前端设计
+</Heading>
+
+<Heading id="KFdSjmN8SwiOP5Xtmpqvmk" level="3">
+  7.1 页面结构
+</Heading>
+
+<Code id="fhNWaQNKZWK0p8EaFEGHHY">
+  ```
+  StatsPage
+  ├─ PageHeader      标题「统计」+ 区间切换（本周 / 本月 / 全部）+ 返回
+  ├─ MetricRow       4 张指标卡：区间时长 / 本区间游戏数 / 最长单次 / 平均每局
+  ├─ TrendRow        左：每日时长柱状图（周视图 7 列，月视图按周聚合，全部按月聚合）
+  │                  右：常玩排行 Top 5（名字可点 → 打开 GameDetailDialog）
+  └─ Heatmap         近 60 / 90 天日历热力图，单元格 title 显示「12-05 · 2 小时 44 分」
+  ```
+</Code>
+
+<BulletedList id="sJFo9HdgI90Vuu9LEQJMqk">
+  图表<Mark bold>不引入图表库</Mark>：柱子用 flex + 高度百分比，热力图用 CSS grid（与现有\
+  `GameCard` / `GameGrid` 的实现风格一致，避免为一张图增加 200 KB 依赖）。
+</BulletedList>
+
+<BulletedList id="uHggIFzosqAaZ0W36bFmiK">
+  颜色只用 `--viz-series-1` 一类主题变量，跟随深浅色主题，不硬编码。
+</BulletedList>
+
+<Heading id="OGfbAmfOMtUBViyITtmg3j" level="3">
+  7.2 会话历史区块（`GameDetailDialog` 内）
+</Heading>
+
+<BulletedList id="NevY4KOorI8SysYj48ylwy">
+  位置：详情对话框底部，标题「游玩记录」，默认折叠，展开后显示最近 20 条。
+</BulletedList>
+
+<BulletedList id="A3EM5VzBKNjOVDzyoTnd0S">
+  每行：`本地日期 周几` · `HH:mm → HH:mm` · `时长` · 状态徽章（正常 / 中断 / 手动补记）。
+</BulletedList>
+
+<BulletedList id="nc1fOa0WM1pEqLPSJn5sgl">
+  行内操作：`改写时长`、`删除`（二次确认，文案写明「只删记录，不影响游戏文件与累计值以外的数据」）。
+</BulletedList>
+
+<BulletedList id="v2pLG327F9KCk52uHCLK1K">
+  底部：`＋ 补记一次游玩` → 打开补记对话框（日期 + 时长，默认今天、1 小时）。
+</BulletedList>
+
+<BulletedList id="IPCtrVnqt3ZmUMq3UTenmB">
+  折叠状态持久化到 `localStorage`，键名 `stats.sessionsExpanded`。
+</BulletedList>
+
+<Heading id="SDaxsd3O61CkadISAWhrnr" level="3">
+  7.3 状态与刷新
+</Heading>
+
+<Table id="vJx442vMzoTj7wqBSDjKbQ" readonly rowHeader>
+  <TableRow id="Rpj39fXgXNRLkiFzy3K0D4">
+    <TableCell id="ctc1_WyJ2Sng0NDJ2TXpvVGo3d3FCU0RqS2JRIiwiUnBqMzlmWGdYTlJMa2lGenkzSzBENCIsIlNuTmpkNnA2c2VXRENsWEVmckdrWm8iXQ_cell">
+      <Paragraph id="ctc1_WyJ2Sng0NDJ2TXpvVGo3d3FCU0RqS2JRIiwiUnBqMzlmWGdYTlJMa2lGenkzSzBENCIsIlNuTmpkNnA2c2VXRENsWEVmckdrWm8iXQ">
+        时机
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJ2Sng0NDJ2TXpvVGo3d3FCU0RqS2JRIiwiUnBqMzlmWGdYTlJMa2lGenkzSzBENCIsIk5LUHdnUW5FclFRV0lmVHFrQTJIMlgiXQ_cell">
+      <Paragraph id="ctc1_WyJ2Sng0NDJ2TXpvVGo3d3FCU0RqS2JRIiwiUnBqMzlmWGdYTlJMa2lGenkzSzBENCIsIk5LUHdnUW5FclFRV0lmVHFrQTJIMlgiXQ">
+        动作
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="gXVNrPTyyEAeOT0jjkvmdU">
+    <TableCell id="ctc1_WyJ2Sng0NDJ2TXpvVGo3d3FCU0RqS2JRIiwiZ1hWTnJQVHl5RUFlT1Qwamprdm1kVSIsIlNuTmpkNnA2c2VXRENsWEVmckdrWm8iXQ_cell">
+      <Paragraph id="ctc1_WyJ2Sng0NDJ2TXpvVGo3d3FCU0RqS2JRIiwiZ1hWTnJQVHl5RUFlT1Qwamprdm1kVSIsIlNuTmpkNnA2c2VXRENsWEVmckdrWm8iXQ">
+        进入统计页
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJ2Sng0NDJ2TXpvVGo3d3FCU0RqS2JRIiwiZ1hWTnJQVHl5RUFlT1Qwamprdm1kVSIsIk5LUHdnUW5FclFRV0lmVHFrQTJIMlgiXQ_cell">
+      <Paragraph id="ctc1_WyJ2Sng0NDJ2TXpvVGo3d3FCU0RqS2JRIiwiZ1hWTnJQVHl5RUFlT1Qwamprdm1kVSIsIk5LUHdnUW5FclFRV0lmVHFrQTJIMlgiXQ">
+        拉一次 `get_play_stats(range)`
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="GxwLNsez1i0eIiblXpRT97">
+    <TableCell id="ctc1_WyJ2Sng0NDJ2TXpvVGo3d3FCU0RqS2JRIiwiR3h3TE5zZXoxaTBlSWlibFhwUlQ5NyIsIlNuTmpkNnA2c2VXRENsWEVmckdrWm8iXQ_cell">
+      <Paragraph id="ctc1_WyJ2Sng0NDJ2TXpvVGo3d3FCU0RqS2JRIiwiR3h3TE5zZXoxaTBlSWlibFhwUlQ5NyIsIlNuTmpkNnA2c2VXRENsWEVmckdrWm8iXQ">
+        切换区间
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJ2Sng0NDJ2TXpvVGo3d3FCU0RqS2JRIiwiR3h3TE5zZXoxaTBlSWlibFhwUlQ5NyIsIk5LUHdnUW5FclFRV0lmVHFrQTJIMlgiXQ_cell">
+      <Paragraph id="ctc1_WyJ2Sng0NDJ2TXpvVGo3d3FCU0RqS2JRIiwiR3h3TE5zZXoxaTBlSWlibFhwUlQ5NyIsIk5LUHdnUW5FclFRV0lmVHFrQTJIMlgiXQ">
+        重新拉取，展示骨架屏，不保留旧区间的数字
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="nESXQl61udzKEsHAGaMDey">
+    <TableCell id="ctc1_WyJ2Sng0NDJ2TXpvVGo3d3FCU0RqS2JRIiwibkVTWFFsNjF1ZHpLRXNIQUdhTURleSIsIlNuTmpkNnA2c2VXRENsWEVmckdrWm8iXQ_cell">
+      <Paragraph id="ctc1_WyJ2Sng0NDJ2TXpvVGo3d3FCU0RqS2JRIiwibkVTWFFsNjF1ZHpLRXNIQUdhTURleSIsIlNuTmpkNnA2c2VXRENsWEVmckdrWm8iXQ">
+        收到 `session://ended`
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJ2Sng0NDJ2TXpvVGo3d3FCU0RqS2JRIiwibkVTWFFsNjF1ZHpLRXNIQUdhTURleSIsIk5LUHdnUW5FclFRV0lmVHFrQTJIMlgiXQ_cell">
+      <Paragraph id="ctc1_WyJ2Sng0NDJ2TXpvVGo3d3FCU0RqS2JRIiwibkVTWFFsNjF1ZHpLRXNIQUdhTURleSIsIk5LUHdnUW5FclFRV0lmVHFrQTJIMlgiXQ">
+        若统计页可见则静默重拉；不可见则置脏标记，下次进入重拉
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="4Pg7kC8q6xQb0kaf4E7Wgq">
+    <TableCell id="ctc1_WyJ2Sng0NDJ2TXpvVGo3d3FCU0RqS2JRIiwiNFBnN2tDOHE2eFFiMGthZjRFN1dncSIsIlNuTmpkNnA2c2VXRENsWEVmckdrWm8iXQ_cell">
+      <Paragraph id="ctc1_WyJ2Sng0NDJ2TXpvVGo3d3FCU0RqS2JRIiwiNFBnN2tDOHE2eFFiMGthZjRFN1dncSIsIlNuTmpkNnA2c2VXRENsWEVmckdrWm8iXQ">
+        修正 / 补记 / 删除成功
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJ2Sng0NDJ2TXpvVGo3d3FCU0RqS2JRIiwiNFBnN2tDOHE2eFFiMGthZjRFN1dncSIsIk5LUHdnUW5FclFRV0lmVHFrQTJIMlgiXQ_cell">
+      <Paragraph id="ctc1_WyJ2Sng0NDJ2TXpvVGo3d3FCU0RqS2JRIiwiNFBnN2tDOHE2eFFiMGthZjRFN1dncSIsIk5LUHdnUW5FclFRV0lmVHFrQTJIMlgiXQ">
+        重新拉取当前游戏的会话列表 + 触发库列表 `reload()`（累计值变了）
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+</Table>
+
+<Heading id="O1Lio5OM2jFRauYRKZXjkc" level="3">
+  7.4 入口与导航
+</Heading>
+
+<BulletedList id="RctH4BVlDSsty8UeBGfOdO">
+  库页工具条（搜索框右侧）新增「统计」按钮，图标 + 文字，`aria-label="查看游玩统计"`。
+</BulletedList>
+
+<BulletedList id="IA4WHwhaR3rFi1T0PERJRn">
+  统计页顶部左侧返回箭头 → `library`。
+</BulletedList>
+
+<BulletedList id="Omr3vF2J5Sq7J64oVvfWYj">
+  手柄：`B` 返回；`←/→` 切换区间；`A` 在排行上打开对应游戏详情。提示条文案同步进\
+  `GamepadHintBar`。
+</BulletedList>
+
+<Heading id="0j9q7irAWE5fbe1Rbplk7h" level="3">
+  7.5 排序 UI
+</Heading>
+
+<BulletedList id="BCl7wxOdxXR3ltM7eAaWvx">
+  `SORT_OPTIONS` 插入 `{ value: "lastPlayed", label: "最近游玩" }`，排在「添加时间」之后。
+</BulletedList>
+
+<BulletedList id="hiLrXbLTIzSoBZyC53Uemf">
+  选中该项时方向控件禁用（`title="最近游玩固定按由近到远排列"`），`order` 内部强制 `desc`。
+</BulletedList>
+
+<BulletedList id="LWuAhY51f3PuiPyoFtz1w0">
+  `localStorage` 校验白名单补 `lastPlayed`，否则旧版本存下的值会被静默丢弃。
+</BulletedList>
+
+<Heading id="YqSUnQODhHrWcDtWdms2gW" level="2">
+  8. 交互与文案细节
+</Heading>
+
+<Table id="CEwWcvoK7x2247zgvk21TE" readonly rowHeader>
+  <TableRow id="MMlE4LGtg0qyIiplf3ICrF">
+    <TableCell id="ctc1_WyJDRXdXY3ZvSzd4MjI0N3pndmsyMVRFIiwiTU1sRTRMR3RnMHF5SWlwbGYzSUNyRiIsIkdWU2RMWXJRckRJN2dEcFh5V3ZBZ3IiXQ_cell">
+      <Paragraph id="ctc1_WyJDRXdXY3ZvSzd4MjI0N3pndmsyMVRFIiwiTU1sRTRMR3RnMHF5SWlwbGYzSUNyRiIsIkdWU2RMWXJRckRJN2dEcFh5V3ZBZ3IiXQ">
+        场景
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJDRXdXY3ZvSzd4MjI0N3pndmsyMVRFIiwiTU1sRTRMR3RnMHF5SWlwbGYzSUNyRiIsImh3SnN4WEpuTFdFbWtMWXZKY1FwVUsiXQ_cell">
+      <Paragraph id="ctc1_WyJDRXdXY3ZvSzd4MjI0N3pndmsyMVRFIiwiTU1sRTRMR3RnMHF5SWlwbGYzSUNyRiIsImh3SnN4WEpuTFdFbWtMWXZKY1FwVUsiXQ">
+        文案
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="9NLGwoeVBu0dmHP6M9jwvC">
+    <TableCell id="ctc1_WyJDRXdXY3ZvSzd4MjI0N3pndmsyMVRFIiwiOU5MR3dvZVZCdTBkbUhQNk05and2QyIsIkdWU2RMWXJRckRJN2dEcFh5V3ZBZ3IiXQ_cell">
+      <Paragraph id="ctc1_WyJDRXdXY3ZvSzd4MjI0N3pndmsyMVRFIiwiOU5MR3dvZVZCdTBkbUhQNk05and2QyIsIkdWU2RMWXJRckRJN2dEcFh5V3ZBZ3IiXQ">
+        补记成功
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJDRXdXY3ZvSzd4MjI0N3pndmsyMVRFIiwiOU5MR3dvZVZCdTBkbUhQNk05and2QyIsImh3SnN4WEpuTFdFbWtMWXZKY1FwVUsiXQ_cell">
+      <Paragraph id="ctc1_WyJDRXdXY3ZvSzd4MjI0N3pndmsyMVRFIiwiOU5MR3dvZVZCdTBkbUhQNk05and2QyIsImh3SnN4WEpuTFdFbWtMWXZKY1FwVUsiXQ">
+        「已补记 1 小时 30 分」
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="xHUAPwD49Ar12t0u6682kt">
+    <TableCell id="ctc1_WyJDRXdXY3ZvSzd4MjI0N3pndmsyMVRFIiwieEhVQVB3RDQ5QXIxMnQwdTY2ODJrdCIsIkdWU2RMWXJRckRJN2dEcFh5V3ZBZ3IiXQ_cell">
+      <Paragraph id="ctc1_WyJDRXdXY3ZvSzd4MjI0N3pndmsyMVRFIiwieEhVQVB3RDQ5QXIxMnQwdTY2ODJrdCIsIkdWU2RMWXJRckRJN2dEcFh5V3ZBZ3IiXQ">
+        删除会话
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJDRXdXY3ZvSzd4MjI0N3pndmsyMVRFIiwieEhVQVB3RDQ5QXIxMnQwdTY2ODJrdCIsImh3SnN4WEpuTFdFbWtMWXZKY1FwVUsiXQ_cell">
+      <Paragraph id="ctc1_WyJDRXdXY3ZvSzd4MjI0N3pndmsyMVRFIiwieEhVQVB3RDQ5QXIxMnQwdTY2ODJrdCIsImh3SnN4WEpuTFdFbWtMWXZKY1FwVUsiXQ">
+        「已删除该次记录，累计时长已同步减少 2 小时 44 分」
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="L1OUaKyK21Psi768K9liZh">
+    <TableCell id="ctc1_WyJDRXdXY3ZvSzd4MjI0N3pndmsyMVRFIiwiTDFPVWFLeUsyMVBzaTc2OEs5bGlaaCIsIkdWU2RMWXJRckRJN2dEcFh5V3ZBZ3IiXQ_cell">
+      <Paragraph id="ctc1_WyJDRXdXY3ZvSzd4MjI0N3pndmsyMVRFIiwiTDFPVWFLeUsyMVBzaTc2OEs5bGlaaCIsIkdWU2RMWXJRckRJN2dEcFh5V3ZBZ3IiXQ">
+        删除最后一次会话
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJDRXdXY3ZvSzd4MjI0N3pndmsyMVRFIiwiTDFPVWFLeUsyMVBzaTc2OEs5bGlaaCIsImh3SnN4WEpuTFdFbWtMWXZKY1FwVUsiXQ_cell">
+      <Paragraph id="ctc1_WyJDRXdXY3ZvSzd4MjI0N3pndmsyMVRFIiwiTDFPVWFLeUsyMVBzaTc2OEs5bGlaaCIsImh3SnN4WEpuTFdFbWtMWXZKY1FwVUsiXQ">
+        追加「该游戏的最近游玩时间已回退到上一次记录」
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="txqR7DeHx9WCml5ZXBN2UO">
+    <TableCell id="ctc1_WyJDRXdXY3ZvSzd4MjI0N3pndmsyMVRFIiwidHhxUjdEZUh4OVdDbWw1WlhCTjJVTyIsIkdWU2RMWXJRckRJN2dEcFh5V3ZBZ3IiXQ_cell">
+      <Paragraph id="ctc1_WyJDRXdXY3ZvSzd4MjI0N3pndmsyMVRFIiwidHhxUjdEZUh4OVdDbWw1WlhCTjJVTyIsIkdWU2RMWXJRckRJN2dEcFh5V3ZBZ3IiXQ">
+        改时长成功
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJDRXdXY3ZvSzd4MjI0N3pndmsyMVRFIiwidHhxUjdEZUh4OVdDbWw1WlhCTjJVTyIsImh3SnN4WEpuTFdFbWtMWXZKY1FwVUsiXQ_cell">
+      <Paragraph id="ctc1_WyJDRXdXY3ZvSzd4MjI0N3pndmsyMVRFIiwidHhxUjdEZUh4OVdDbWw1WlhCTjJVTyIsImh3SnN4WEpuTFdFbWtMWXZKY1FwVUsiXQ">
+        「已将本次记录改为 1 小时（原 2 小时 44 分）」
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="YpkrX53LQturcztDT0YCnw">
+    <TableCell id="ctc1_WyJDRXdXY3ZvSzd4MjI0N3pndmsyMVRFIiwiWXBrclg1M0xRdHVyY3p0RFQwWUNudyIsIkdWU2RMWXJRckRJN2dEcFh5V3ZBZ3IiXQ_cell">
+      <Paragraph id="ctc1_WyJDRXdXY3ZvSzd4MjI0N3pndmsyMVRFIiwiWXBrclg1M0xRdHVyY3p0RFQwWUNudyIsIkdWU2RMWXJRckRJN2dEcFh5V3ZBZ3IiXQ">
+        统计页空态
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJDRXdXY3ZvSzd4MjI0N3pndmsyMVRFIiwiWXBrclg1M0xRdHVyY3p0RFQwWUNudyIsImh3SnN4WEpuTFdFbWtMWXZKY1FwVUsiXQ_cell">
+      <Paragraph id="ctc1_WyJDRXdXY3ZvSzd4MjI0N3pndmsyMVRFIiwiWXBrclg1M0xRdHVyY3p0RFQwWUNudyIsImh3SnN4WEpuTFdFbWtMWXZKY1FwVUsiXQ">
+        「还没有可统计的游玩记录。启动任意游戏一次，这里就会出现数据。」
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="9sMtBXDPkaJ4YtQ0OxFcBN">
+    <TableCell id="ctc1_WyJDRXdXY3ZvSzd4MjI0N3pndmsyMVRFIiwiOXNNdEJYRFBrYUo0WXRRME94RmNCTiIsIkdWU2RMWXJRckRJN2dEcFh5V3ZBZ3IiXQ_cell">
+      <Paragraph id="ctc1_WyJDRXdXY3ZvSzd4MjI0N3pndmsyMVRFIiwiOXNNdEJYRFBrYUo0WXRRME94RmNCTiIsIkdWU2RMWXJRckRJN2dEcFh5V3ZBZ3IiXQ">
+        休眠差值提示
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJDRXdXY3ZvSzd4MjI0N3pndmsyMVRFIiwiOXNNdEJYRFBrYUo0WXRRME94RmNCTiIsImh3SnN4WEpuTFdFbWtMWXZKY1FwVUsiXQ_cell">
+      <Paragraph id="ctc1_WyJDRXdXY3ZvSzd4MjI0N3pndmsyMVRFIiwiOXNNdEJYRFBrYUo0WXRRME94RmNCTiIsImh3SnN4WEpuTFdFbWtMWXZKY1FwVUsiXQ">
+        「期间休眠 / 待机约 1 小时 20 分（不计入时长）」
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+</Table>
+
+<Heading id="qkk70hDoLl1YR3H8gRDK6s" level="2">
+  9. 测试计划
+</Heading>
+
+<Heading id="HkuJZofyPdhuKoX0j1MM4S" level="3">
+  9.1 Rust 单元测试（目标 ≥ 14 条）
+</Heading>
+
+<Table id="kMU93oBOaXUIZkPAePWVdO" readonly rowHeader>
+  <TableRow id="HuarMmeYRosIwv5jYYNpll">
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiSHVhck1tZVlSb3NJd3Y1allZTnBsbCIsImZZSm5kOUcwaTZNeURrTW92NVFLcjAiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiSHVhck1tZVlSb3NJd3Y1allZTnBsbCIsImZZSm5kOUcwaTZNeURrTW92NVFLcjAiXQ">
+        #
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiSHVhck1tZVlSb3NJd3Y1allZTnBsbCIsInRRZTY5Nlh3dzdCblM5WFJ2UEFUcEgiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiSHVhck1tZVlSb3NJd3Y1allZTnBsbCIsInRRZTY5Nlh3dzdCblM5WFJ2UEFUcEgiXQ">
+        用例
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiSHVhck1tZVlSb3NJd3Y1allZTnBsbCIsIm9jREE0SmhZeVc2VWg4Vk42TE9WRFMiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiSHVhck1tZVlSb3NJd3Y1allZTnBsbCIsIm9jREE0SmhZeVc2VWg4Vk42TE9WRFMiXQ">
+        断言
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="qhBWWL97ZAbHoQLVumLdR6">
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwicWhCV1dMOTdaQWJIb1FMVnVtTGRSNiIsImZZSm5kOUcwaTZNeURrTW92NVFLcjAiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwicWhCV1dMOTdaQWJIb1FMVnVtTGRSNiIsImZZSm5kOUcwaTZNeURrTW92NVFLcjAiXQ">
+        1
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwicWhCV1dMOTdaQWJIb1FMVnVtTGRSNiIsInRRZTY5Nlh3dzdCblM5WFJ2UEFUcEgiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwicWhCV1dMOTdaQWJIb1FMVnVtTGRSNiIsInRRZTY5Nlh3dzdCblM5WFJ2UEFUcEgiXQ">
+        周界：周日 23:59 与周一 00:01 的两条会话
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwicWhCV1dMOTdaQWJIb1FMVnVtTGRSNiIsIm9jREE0SmhZeVc2VWg4Vk42TE9WRFMiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwicWhCV1dMOTdaQWJIb1FMVnVtTGRSNiIsIm9jREE0SmhZeVc2VWg4Vk42TE9WRFMiXQ">
+        只把周一那條算入「本周」
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="fYhVXwWgYWU3x2qdvsRw8C">
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiZlloVlh3V2dZV1UzeDJxZHZzUnc4QyIsImZZSm5kOUcwaTZNeURrTW92NVFLcjAiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiZlloVlh3V2dZV1UzeDJxZHZzUnc4QyIsImZZSm5kOUcwaTZNeURrTW92NVFLcjAiXQ">
+        2
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiZlloVlh3V2dZV1UzeDJxZHZzUnc4QyIsInRRZTY5Nlh3dzdCblM5WFJ2UEFUcEgiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiZlloVlh3V2dZV1UzeDJxZHZzUnc4QyIsInRRZTY5Nlh3dzdCblM5WFJ2UEFUcEgiXQ">
+        跨零点：22:10 → 次日 01:02
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiZlloVlh3V2dZV1UzeDJxZHZzUnc4QyIsIm9jREE0SmhZeVc2VWg4Vk42TE9WRFMiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiZlloVlh3V2dZV1UzeDJxZHZzUnc4QyIsIm9jREE0SmhZeVc2VWg4Vk42TE9WRFMiXQ">
+        整段计入开始日，`daily` 不拆分
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="cZ6QRtpYJ49RnuNQ2ev7cx">
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiY1o2UVJ0cFlKNDlSbnVOUTJldjdjeCIsImZZSm5kOUcwaTZNeURrTW92NVFLcjAiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiY1o2UVJ0cFlKNDlSbnVOUTJldjdjeCIsImZZSm5kOUcwaTZNeURrTW92NVFLcjAiXQ">
+        3
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiY1o2UVJ0cFlKNDlSbnVOUTJldjdjeCIsInRRZTY5Nlh3dzdCblM5WFJ2UEFUcEgiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiY1o2UVJ0cFlKNDlSbnVOUTJldjdjeCIsInRRZTY5Nlh3dzdCblM5WFJ2UEFUcEgiXQ">
+        空库
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiY1o2UVJ0cFlKNDlSbnVOUTJldjdjeCIsIm9jREE0SmhZeVc2VWg4Vk42TE9WRFMiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiY1o2UVJ0cFlKNDlSbnVOUTJldjdjeCIsIm9jREE0SmhZeVc2VWg4Vk42TE9WRFMiXQ">
+        `daily` 长度符合区间且全 0，无 Err
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="tLqCw8LMqWYY6pnh8IIroG">
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwidExxQ3c4TE1xV1lZNnBuaDhJSXJvRyIsImZZSm5kOUcwaTZNeURrTW92NVFLcjAiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwidExxQ3c4TE1xV1lZNnBuaDhJSXJvRyIsImZZSm5kOUcwaTZNeURrTW92NVFLcjAiXQ">
+        4
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwidExxQ3c4TE1xV1lZNnBuaDhJSXJvRyIsInRRZTY5Nlh3dzdCblM5WFJ2UEFUcEgiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwidExxQ3c4TE1xV1lZNnBuaDhJSXJvRyIsInRRZTY5Nlh3dzdCblM5WFJ2UEFUcEgiXQ">
+        脏 `started_at`（`"not-a-date"`）
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwidExxQ3c4TE1xV1lZNnBuaDhJSXJvRyIsIm9jREE0SmhZeVc2VWg4Vk42TE9WRFMiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwidExxQ3c4TE1xV1lZNnBuaDhJSXJvRyIsIm9jREE0SmhZeVc2VWg4Vk42TE9WRFMiXQ">
+        跳过该行，其余正常聚合
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="RnO0B80xJhOf1vfy4CGA5i">
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiUm5PMEI4MHhKaE9mMXZmeTRDR0E1aSIsImZZSm5kOUcwaTZNeURrTW92NVFLcjAiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiUm5PMEI4MHhKaE9mMXZmeTRDR0E1aSIsImZZSm5kOUcwaTZNeURrTW92NVFLcjAiXQ">
+        5
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiUm5PMEI4MHhKaE9mMXZmeTRDR0E1aSIsInRRZTY5Nlh3dzdCblM5WFJ2UEFUcEgiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiUm5PMEI4MHhKaE9mMXZmeTRDR0E1aSIsInRRZTY5Nlh3dzdCblM5WFJ2UEFUcEgiXQ">
+        `duration_seconds = 0`
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiUm5PMEI4MHhKaE9mMXZmeTRDR0E1aSIsIm9jREE0SmhZeVc2VWg4Vk42TE9WRFMiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiUm5PMEI4MHhKaE9mMXZmeTRDR0E1aSIsIm9jREE0SmhZeVc2VWg4Vk42TE9WRFMiXQ">
+        计入会话数，时长 0
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="ZfujYOLTtGow0rL67yM7j5">
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiWmZ1allPTFR0R293MHJMNjd5TTdqNSIsImZZSm5kOUcwaTZNeURrTW92NVFLcjAiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiWmZ1allPTFR0R293MHJMNjd5TTdqNSIsImZZSm5kOUcwaTZNeURrTW92NVFLcjAiXQ">
+        6
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiWmZ1allPTFR0R293MHJMNjd5TTdqNSIsInRRZTY5Nlh3dzdCblM5WFJ2UEFUcEgiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiWmZ1allPTFR0R293MHJMNjd5TTdqNSIsInRRZTY5Nlh3dzdCblM5WFJ2UEFUcEgiXQ">
+        时区偏移 +480 / -300 同一批数据
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiWmZ1allPTFR0R293MHJMNjd5TTdqNSIsIm9jREE0SmhZeVc2VWg4Vk42TE9WRFMiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiWmZ1allPTFR0R293MHJMNjd5TTdqNSIsIm9jREE0SmhZeVc2VWg4Vk42TE9WRFMiXQ">
+        归属日期随偏移变化，总时长不变
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="VYpCR6X6gM7aUK0harEkEj">
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiVllwQ1I2WDZnTTdhVUswaGFyRWtFaiIsImZZSm5kOUcwaTZNeURrTW92NVFLcjAiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiVllwQ1I2WDZnTTdhVUswaGFyRWtFaiIsImZZSm5kOUcwaTZNeURrTW92NVFLcjAiXQ">
+        7
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiVllwQ1I2WDZnTTdhVUswaGFyRWtFaiIsInRRZTY5Nlh3dzdCblM5WFJ2UEFUcEgiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiVllwQ1I2WDZnTTdhVUswaGFyRWtFaiIsInRRZTY5Nlh3dzdCblM5WFJ2UEFUcEgiXQ">
+        Top 5 截断
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiVllwQ1I2WDZnTTdhVUswaGFyRWtFaiIsIm9jREE0SmhZeVc2VWg4Vk42TE9WRFMiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiVllwQ1I2WDZnTTdhVUswaGFyRWtFaiIsIm9jREE0SmhZeVc2VWg4Vk42TE9WRFMiXQ">
+        6 款游戏时只返回 5，且第 6 款仍计入 `game_count`
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="mHymx3wMKE63t8kOPjPyxj">
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwibUh5bXgzd01LRTYzdDhrT1BqUHl4aiIsImZZSm5kOUcwaTZNeURrTW92NVFLcjAiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwibUh5bXgzd01LRTYzdDhrT1BqUHl4aiIsImZZSm5kOUcwaTZNeURrTW92NVFLcjAiXQ">
+        8
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwibUh5bXgzd01LRTYzdDhrT1BqUHl4aiIsInRRZTY5Nlh3dzdCblM5WFJ2UEFUcEgiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwibUh5bXgzd01LRTYzdDhrT1BqUHl4aiIsInRRZTY5Nlh3dzdCblM5WFJ2UEFUcEgiXQ">
+        `lastPlayed` 排序
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwibUh5bXgzd01LRTYzdDhrT1BqUHl4aiIsIm9jREE0SmhZeVc2VWg4Vk42TE9WRFMiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwibUh5bXgzd01LRTYzdDhrT1BqUHl4aiIsIm9jREE0SmhZeVc2VWg4Vk42TE9WRFMiXQ">
+        有值在前（降序），`NULL` 在末
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="WzbuGxia9TDF31bekouUHe">
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiV3pidUd4aWE5VERGMzFiZWtvdVVIZSIsImZZSm5kOUcwaTZNeURrTW92NVFLcjAiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiV3pidUd4aWE5VERGMzFiZWtvdVVIZSIsImZZSm5kOUcwaTZNeURrTW92NVFLcjAiXQ">
+        9
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiV3pidUd4aWE5VERGMzFiZWtvdVVIZSIsInRRZTY5Nlh3dzdCblM5WFJ2UEFUcEgiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiV3pidUd4aWE5VERGMzFiZWtvdVVIZSIsInRRZTY5Nlh3dzdCblM5WFJ2UEFUcEgiXQ">
+        `lastPlayed` + `asc`
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiV3pidUd4aWE5VERGMzFiZWtvdVVIZSIsIm9jREE0SmhZeVc2VWg4Vk42TE9WRFMiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiV3pidUd4aWE5VERGMzFiZWtvdVVIZSIsIm9jREE0SmhZeVc2VWg4Vk42TE9WRFMiXQ">
+        不 panic，`NULL` 在前（记录为已知行为）
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="nAjzmY5IOb7QalRaMmHMWL">
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwibkFqem1ZNUlPYjdRYWxSYU1tSE1XTCIsImZZSm5kOUcwaTZNeURrTW92NVFLcjAiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwibkFqem1ZNUlPYjdRYWxSYU1tSE1XTCIsImZZSm5kOUcwaTZNeURrTW92NVFLcjAiXQ">
+        10
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwibkFqem1ZNUlPYjdRYWxSYU1tSE1XTCIsInRRZTY5Nlh3dzdCblM5WFJ2UEFUcEgiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwibkFqem1ZNUlPYjdRYWxSYU1tSE1XTCIsInRRZTY5Nlh3dzdCblM5WFJ2UEFUcEgiXQ">
+        补记写入
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwibkFqem1ZNUlPYjdRYWxSYU1tSE1XTCIsIm9jREE0SmhZeVc2VWg4Vk42TE9WRFMiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwibkFqem1ZNUlPYjdRYWxSYU1tSE1XTCIsIm9jREE0SmhZeVc2VWg4Vk42TE9WRFMiXQ">
+        `origin='manual'`、`status='completed'`、`duration` 正确
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="FxXXdyOPHdl5o2GBw9rMUL">
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiRnhYWGR5T1BIZGw1bzJHQnc5ck1VTCIsImZZSm5kOUcwaTZNeURrTW92NVFLcjAiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiRnhYWGR5T1BIZGw1bzJHQnc5ck1VTCIsImZZSm5kOUcwaTZNeURrTW92NVFLcjAiXQ">
+        11
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiRnhYWGR5T1BIZGw1bzJHQnc5ck1VTCIsInRRZTY5Nlh3dzdCblM5WFJ2UEFUcEgiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiRnhYWGR5T1BIZGw1bzJHQnc5ck1VTCIsInRRZTY5Nlh3dzdCblM5WFJ2UEFUcEgiXQ">
+        补记累加
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiRnhYWGR5T1BIZGw1bzJHQnc5ck1VTCIsIm9jREE0SmhZeVc2VWg4Vk42TE9WRFMiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiRnhYWGR5T1BIZGw1bzJHQnc5ck1VTCIsIm9jREE0SmhZeVc2VWg4Vk42TE9WRFMiXQ">
+        事务后 `total_play_seconds` 增加等量
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="DxAQBoGYSY0UOVAq6pTdrz">
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiRHhBUUJvR1lTWTBVT1ZBcTZwVGRyeiIsImZZSm5kOUcwaTZNeURrTW92NVFLcjAiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiRHhBUUJvR1lTWTBVT1ZBcTZwVGRyeiIsImZZSm5kOUcwaTZNeURrTW92NVFLcjAiXQ">
+        12
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiRHhBUUJvR1lTWTBVT1ZBcTZwVGRyeiIsInRRZTY5Nlh3dzdCblM5WFJ2UEFUcEgiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiRHhBUUJvR1lTWTBVT1ZBcTZwVGRyeiIsInRRZTY5Nlh3dzdCblM5WFJ2UEFUcEgiXQ">
+        改时长
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiRHhBUUJvR1lTWTBVT1ZBcTZwVGRyeiIsIm9jREE0SmhZeVc2VWg4Vk42TE9WRFMiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiRHhBUUJvR1lTWTBVT1ZBcTZwVGRyeiIsIm9jREE0SmhZeVc2VWg4Vk42TE9WRFMiXQ">
+        会话新值正确，累计值等于旧值 + 差值
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="6HrarKHUA5GGAeH8J7v9jc">
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiNkhyYXJLSFVBNUdHQWVIOEo3djlqYyIsImZZSm5kOUcwaTZNeURrTW92NVFLcjAiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiNkhyYXJLSFVBNUdHQWVIOEo3djlqYyIsImZZSm5kOUcwaTZNeURrTW92NVFLcjAiXQ">
+        13
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiNkhyYXJLSFVBNUdHQWVIOEo3djlqYyIsInRRZTY5Nlh3dzdCblM5WFJ2UEFUcEgiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiNkhyYXJLSFVBNUdHQWVIOEo3djlqYyIsInRRZTY5Nlh3dzdCblM5WFJ2UEFUcEgiXQ">
+        删除会话
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiNkhyYXJLSFVBNUdHQWVIOEo3djlqYyIsIm9jREE0SmhZeVc2VWg4Vk42TE9WRFMiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiNkhyYXJLSFVBNUdHQWVIOEo3djlqYyIsIm9jREE0SmhZeVc2VWg4Vk42TE9WRFMiXQ">
+        会话消失，累计值减去该段，`last_played_at` 回退到上一条
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="P1GJoG4t15iYLTjGgaY707">
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiUDFHSm9HNHQxNWlZTFRqR2dhWTcwNyIsImZZSm5kOUcwaTZNeURrTW92NVFLcjAiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiUDFHSm9HNHQxNWlZTFRqR2dhWTcwNyIsImZZSm5kOUcwaTZNeURrTW92NVFLcjAiXQ">
+        14
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiUDFHSm9HNHQxNWlZTFRqR2dhWTcwNyIsInRRZTY5Nlh3dzdCblM5WFJ2UEFUcEgiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiUDFHSm9HNHQxNWlZTFRqR2dhWTcwNyIsInRRZTY5Nlh3dzdCblM5WFJ2UEFUcEgiXQ">
+        改 / 删 `running` 会话
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiUDFHSm9HNHQxNWlZTFRqR2dhWTcwNyIsIm9jREE0SmhZeVc2VWg4Vk42TE9WRFMiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiUDFHSm9HNHQxNWlZTFRqR2dhWTcwNyIsIm9jREE0SmhZeVc2VWg4Vk42TE9WRFMiXQ">
+        返回 `InvalidArgument`，库未被修改
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="MlR7GaQAwmQkfC1SSH2vhk">
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiTWxSN0dhUUF3bVFrZkMxU1NIMnZoayIsImZZSm5kOUcwaTZNeURrTW92NVFLcjAiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiTWxSN0dhUUF3bVFrZkMxU1NIMnZoayIsImZZSm5kOUcwaTZNeURrTW92NVFLcjAiXQ">
+        15
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiTWxSN0dhUUF3bVFrZkMxU1NIMnZoayIsInRRZTY5Nlh3dzdCblM5WFJ2UEFUcEgiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiTWxSN0dhUUF3bVFrZkMxU1NIMnZoayIsInRRZTY5Nlh3dzdCblM5WFJ2UEFUcEgiXQ">
+        回写导致负数
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiTWxSN0dhUUF3bVFrZkMxU1NIMnZoayIsIm9jREE0SmhZeVc2VWg4Vk42TE9WRFMiXQ_cell">
+      <Paragraph id="ctc1_WyJrTVU5M29CT2FYVUlaa1BBZVBXVmRPIiwiTWxSN0dhUUF3bVFrZkMxU1NIMnZoayIsIm9jREE0SmhZeVc2VWg4Vk42TE9WRFMiXQ">
+        返回 `InvalidArgument` 且事务回滚（会话保持原值）
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+</Table>
+
+<Heading id="Ew5DavO1bwJSPODk7daaTS" level="3">
+  9.2 手工验收
+</Heading>
+
+<NumberedList id="gVgU0EZje85VOWdCDYcUg4">
+  真实库中选一款有 10+ 次会话的游戏，核对：会话时长求和 == `total_play_seconds`。
+</NumberedList>
+
+<NumberedList id="Erx8LjXIRYavX1jBcjWwJT">
+  补记 1 小时 → 卡片总时长 +1 小时、统计页数字 +1 小时、「最近游玩」跳到最前。
+</NumberedList>
+
+<NumberedList id="LcQzrkdR6zW5WTenoux5jC">
+  启动游戏 2 分钟 → 关闭 → 会话历史出现一条 `completed`，统计页本周 +2 分钟。
+</NumberedList>
+
+<NumberedList id="eWfgcfHdbDoFfwOag2qRt4">
+  强杀应用（任务管理器）→ 重启 → 恢复为 `interrupted` → 会话历史显示「中断」且时长非 0。
+</NumberedList>
+
+<NumberedList id="6807YryGo0KNPQWwxI1EEk">
+  切换深浅色主题，统计页与热力图配色跟随，无硬编码颜色残留。
+</NumberedList>
+
+<NumberedList id="E8vtbn0BmaAjF16Xn2JR7d">
+  手柄：`B` 从统计页返回库页，不残留焦点。
+</NumberedList>
+
+<Heading id="4YCmhhoJ1ZxxIGwfa0H4qc" level="2">
+  10. 实施阶段
+</Heading>
+
+<Table id="tOzPTGnRxsJJZhenhEqMH5" readonly rowHeader>
+  <TableRow id="KkVyENQcJqYUTUlPaPSnff">
+    <TableCell id="ctc1_WyJ0T3pQVEduUnhzSkpaaGVuaEVxTUg1IiwiS2tWeUVOUWNKcVlVVFVsUGFQU25mZiIsIktwTXVvYXpBck5zOHJiMjVkMVg1dU0iXQ_cell">
+      <Paragraph id="ctc1_WyJ0T3pQVEduUnhzSkpaaGVuaEVxTUg1IiwiS2tWeUVOUWNKcVlVVFVsUGFQU25mZiIsIktwTXVvYXpBck5zOHJiMjVkMVg1dU0iXQ">
+        阶段
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJ0T3pQVEduUnhzSkpaaGVuaEVxTUg1IiwiS2tWeUVOUWNKcVlVVFVsUGFQU25mZiIsIlZrMzhJU1NlbU9VS0xQVE9qMXRDMnIiXQ_cell">
+      <Paragraph id="ctc1_WyJ0T3pQVEduUnhzSkpaaGVuaEVxTUg1IiwiS2tWeUVOUWNKcVlVVFVsUGFQU25mZiIsIlZrMzhJU1NlbU9VS0xQVE9qMXRDMnIiXQ">
+        内容
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJ0T3pQVEduUnhzSkpaaGVuaEVxTUg1IiwiS2tWeUVOUWNKcVlVVFVsUGFQU25mZiIsIlJzSGN3TnFSZFBsY3VmbUdOZzlodDIiXQ_cell">
+      <Paragraph id="ctc1_WyJ0T3pQVEduUnhzSkpaaGVuaEVxTUg1IiwiS2tWeUVOUWNKcVlVVFVsUGFQU25mZiIsIlJzSGN3TnFSZFBsY3VmbUdOZzlodDIiXQ">
+        出口条件
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="EELCUhGCZNN65ULAiEhgot">
+    <TableCell id="ctc1_WyJ0T3pQVEduUnhzSkpaaGVuaEVxTUg1IiwiRUVMQ1VoR0NaTk42NVVMQWlFaGdvdCIsIktwTXVvYXpBck5zOHJiMjVkMVg1dU0iXQ_cell">
+      <Paragraph id="ctc1_WyJ0T3pQVEduUnhzSkpaaGVuaEVxTUg1IiwiRUVMQ1VoR0NaTk42NVVMQWlFaGdvdCIsIktwTXVvYXpBck5zOHJiMjVkMVg1dU0iXQ">
+        <Mark bold>S1 数据层</Mark>
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJ0T3pQVEduUnhzSkpaaGVuaEVxTUg1IiwiRUVMQ1VoR0NaTk42NVVMQWlFaGdvdCIsIlZrMzhJU1NlbU9VS0xQVE9qMXRDMnIiXQ_cell">
+      <Paragraph id="ctc1_WyJ0T3pQVEduUnhzSkpaaGVuaEVxTUg1IiwiRUVMQ1VoR0NaTk42NVVMQWlFaGdvdCIsIlZrMzhJU1NlbU9VS0xQVE9qMXRDMnIiXQ">
+        迁移 0003、`models::PlaySession.origin`、`database/stats.rs` 聚合纯函数、`LastPlayed` 排序
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJ0T3pQVEduUnhzSkpaaGVuaEVxTUg1IiwiRUVMQ1VoR0NaTk42NVVMQWlFaGdvdCIsIlJzSGN3TnFSZFBsY3VmbUdOZzlodDIiXQ_cell">
+      <Paragraph id="ctc1_WyJ0T3pQVEduUnhzSkpaaGVuaEVxTUg1IiwiRUVMQ1VoR0NaTk42NVVMQWlFaGdvdCIsIlJzSGN3TnFSZFBsY3VmbUdOZzlodDIiXQ">
+        9.1 的 #1–#9 全绿
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="KCWzx1fDJmUUroJOIuLQff">
+    <TableCell id="ctc1_WyJ0T3pQVEduUnhzSkpaaGVuaEVxTUg1IiwiS0NXengxZkRKbVVVcm9KT0l1TFFmZiIsIktwTXVvYXpBck5zOHJiMjVkMVg1dU0iXQ_cell">
+      <Paragraph id="ctc1_WyJ0T3pQVEduUnhzSkpaaGVuaEVxTUg1IiwiS0NXengxZkRKbVVVcm9KT0l1TFFmZiIsIktwTXVvYXpBck5zOHJiMjVkMVg1dU0iXQ">
+        <Mark bold>S2 修正链路</Mark>
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJ0T3pQVEduUnhzSkpaaGVuaEVxTUg1IiwiS0NXengxZkRKbVVVcm9KT0l1TFFmZiIsIlZrMzhJU1NlbU9VS0xQVE9qMXRDMnIiXQ_cell">
+      <Paragraph id="ctc1_WyJ0T3pQVEduUnhzSkpaaGVuaEVxTUg1IiwiS0NXengxZkRKbVVVcm9KT0l1TFFmZiIsIlZrMzhJU1NlbU9VS0xQVE9qMXRDMnIiXQ">
+        `add_manual_session` / `update_session_duration` / `delete_session`（含事务回写与 `last_played_at` 重算）
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJ0T3pQVEduUnhzSkpaaGVuaEVxTUg1IiwiS0NXengxZkRKbVVVcm9KT0l1TFFmZiIsIlJzSGN3TnFSZFBsY3VmbUdOZzlodDIiXQ_cell">
+      <Paragraph id="ctc1_WyJ0T3pQVEduUnhzSkpaaGVuaEVxTUg1IiwiS0NXengxZkRKbVVVcm9KT0l1TFFmZiIsIlJzSGN3TnFSZFBsY3VmbUdOZzlodDIiXQ">
+        9.1 的 #10–#15 全绿
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="yE7ST4YUCI6SP7JUoqoqyQ">
+    <TableCell id="ctc1_WyJ0T3pQVEduUnhzSkpaaGVuaEVxTUg1IiwieUU3U1Q0WVVDSTZTUDdKVW9xb3F5USIsIktwTXVvYXpBck5zOHJiMjVkMVg1dU0iXQ_cell">
+      <Paragraph id="ctc1_WyJ0T3pQVEduUnhzSkpaaGVuaEVxTUg1IiwieUU3U1Q0WVVDSTZTUDdKVW9xb3F5USIsIktwTXVvYXpBck5zOHJiMjVkMVg1dU0iXQ">
+        <Mark bold>S3 统计页</Mark>
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJ0T3pQVEduUnhzSkpaaGVuaEVxTUg1IiwieUU3U1Q0WVVDSTZTUDdKVW9xb3F5USIsIlZrMzhJU1NlbU9VS0xQVE9qMXRDMnIiXQ_cell">
+      <Paragraph id="ctc1_WyJ0T3pQVEduUnhzSkpaaGVuaEVxTUg1IiwieUU3U1Q0WVVDSTZTUDdKVW9xb3F5USIsIlZrMzhJU1NlbU9VS0xQVE9qMXRDMnIiXQ">
+        `StatsPage` + `useStats` + 空态/加载态 + 手柄映射 + 库页入口
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJ0T3pQVEduUnhzSkpaaGVuaEVxTUg1IiwieUU3U1Q0WVVDSTZTUDdKVW9xb3F5USIsIlJzSGN3TnFSZFBsY3VmbUdOZzlodDIiXQ_cell">
+      <Paragraph id="ctc1_WyJ0T3pQVEduUnhzSkpaaGVuaEVxTUg1IiwieUU3U1Q0WVVDSTZTUDdKVW9xb3F5USIsIlJzSGN3TnFSZFBsY3VmbUdOZzlodDIiXQ">
+        手工验收 1、2、5、6 通过
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="geUTwxBRIHQW6XBN0m747D">
+    <TableCell id="ctc1_WyJ0T3pQVEduUnhzSkpaaGVuaEVxTUg1IiwiZ2VVVHd4QlJJSFFXNlhCTjBtNzQ3RCIsIktwTXVvYXpBck5zOHJiMjVkMVg1dU0iXQ_cell">
+      <Paragraph id="ctc1_WyJ0T3pQVEduUnhzSkpaaGVuaEVxTUg1IiwiZ2VVVHd4QlJJSFFXNlhCTjBtNzQ3RCIsIktwTXVvYXpBck5zOHJiMjVkMVg1dU0iXQ">
+        <Mark bold>S4 会话历史</Mark>
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJ0T3pQVEduUnhzSkpaaGVuaEVxTUg1IiwiZ2VVVHd4QlJJSFFXNlhCTjBtNzQ3RCIsIlZrMzhJU1NlbU9VS0xQVE9qMXRDMnIiXQ_cell">
+      <Paragraph id="ctc1_WyJ0T3pQVEduUnhzSkpaaGVuaEVxTUg1IiwiZ2VVVHd4QlJJSFFXNlhCTjBtNzQ3RCIsIlZrMzhJU1NlbU9VS0xQVE9qMXRDMnIiXQ">
+        `GameDetailDialog` 区块、补记对话框、删除确认、休眠差值提示
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJ0T3pQVEduUnhzSkpaaGVuaEVxTUg1IiwiZ2VVVHd4QlJJSFFXNlhCTjBtNzQ3RCIsIlJzSGN3TnFSZFBsY3VmbUdOZzlodDIiXQ_cell">
+      <Paragraph id="ctc1_WyJ0T3pQVEduUnhzSkpaaGVuaEVxTUg1IiwiZ2VVVHd4QlJJSFFXNlhCTjBtNzQ3RCIsIlJzSGN3TnFSZFBsY3VmbUdOZzlodDIiXQ">
+        手工验收 3、4 通过
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+</Table>
+
+<Paragraph id="kngS4ilMfe5PrTUR2QKrAN">
+  每阶段结束照例跑六项：`cargo fmt --check`、`cargo clippy --all-targets`（零警告）、\
+  `cargo test`、`npx tsc --noEmit`、`npm run build`、`npm run tauri build`。
+</Paragraph>
+
+<Heading id="q4AxJ2bWK9C5GuHv4Q4GpU" level="2">
+  11. 已知限制
+</Heading>
+
+<NumberedList id="c80UzaX7hgdKHsKgRrVzny">
+  <Mark bold>跨零点不拆分</Mark>：单日时长可能超过 24 小时（ADR-22）。
+</NumberedList>
+
+<NumberedList id="GI6tLJ0WGEZSCSWURoFtjB">
+  <Mark bold>时区变更会改历史归属</Mark>：出差改系统时区后，旧数据按新时区重新归日，某天数字会变。\
+  数据本身（总时长）不受影响。
+</NumberedList>
+
+<NumberedList id="Vk8mMXuGLBponqmiaxmGNn">
+  <Mark bold>墙钟与计时不一致</Mark>：休眠、待机期间墙钟走、计时不走，会话历史需靠差值提示解释。
+</NumberedList>
+
+<NumberedList id="mq9JQg587ReCt42RcZmdST">
+  <Mark bold>手动补记无法区分「真的玩了」与「补错」</Mark>：无校验依据，只能靠用户自查。
+</NumberedList>
+
+<NumberedList id="dN5TGQer6qdKCiB81J2Fcm">
+  <Mark bold>「全部」区间的图表做了 365 天截断</Mark>：更早的会话仍计入总时长，只是不画在图上。
+</NumberedList>
+
+<NumberedList id="TMDmQ69tsaW3dqVJ5RbbsP">
+  <Mark bold>不改开始时间</Mark>：只允许改时长，避免破坏归日规则。
+</NumberedList>
+
+<Heading id="RmxladPRqvvQhpLn4sEktW" level="2">
+  12. 风险与回滚
+</Heading>
+
+<Table id="DTNQgfuGlsZ1nVvw4apY10" readonly rowHeader>
+  <TableRow id="VnoHIqRKYATfk5LIEoDqOG">
+    <TableCell id="ctc1_WyJEVE5RZ2Z1R2xzWjFuVnZ3NGFwWTEwIiwiVm5vSElxUktZQVRmazVMSUVvRHFPRyIsIkNzMFlTY21nS3FFY0Z0YXh3RkVqRkgiXQ_cell">
+      <Paragraph id="ctc1_WyJEVE5RZ2Z1R2xzWjFuVnZ3NGFwWTEwIiwiVm5vSElxUktZQVRmazVMSUVvRHFPRyIsIkNzMFlTY21nS3FFY0Z0YXh3RkVqRkgiXQ">
+        风险
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJEVE5RZ2Z1R2xzWjFuVnZ3NGFwWTEwIiwiVm5vSElxUktZQVRmazVMSUVvRHFPRyIsImFCQ2Z5OGk2RkxCTk9MdUhCbjJMZnEiXQ_cell">
+      <Paragraph id="ctc1_WyJEVE5RZ2Z1R2xzWjFuVnZ3NGFwWTEwIiwiVm5vSElxUktZQVRmazVMSUVvRHFPRyIsImFCQ2Z5OGk2RkxCTk9MdUhCbjJMZnEiXQ">
+        说明
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJEVE5RZ2Z1R2xzWjFuVnZ3NGFwWTEwIiwiVm5vSElxUktZQVRmazVMSUVvRHFPRyIsIlJBWTE4Q0E3eWZZOW9qS0Z6RXgzWTQiXQ_cell">
+      <Paragraph id="ctc1_WyJEVE5RZ2Z1R2xzWjFuVnZ3NGFwWTEwIiwiVm5vSElxUktZQVRmazVMSUVvRHFPRyIsIlJBWTE4Q0E3eWZZOW9qS0Z6RXgzWTQiXQ">
+        缓解
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="w7J9pW5uP6L6dpa80qgDvd">
+    <TableCell id="ctc1_WyJEVE5RZ2Z1R2xzWjFuVnZ3NGFwWTEwIiwidzdKOXBXNXVQNkw2ZHBhODBxZ0R2ZCIsIkNzMFlTY21nS3FFY0Z0YXh3RkVqRkgiXQ_cell">
+      <Paragraph id="ctc1_WyJEVE5RZ2Z1R2xzWjFuVnZ3NGFwWTEwIiwidzdKOXBXNXVQNkw2ZHBhODBxZ0R2ZCIsIkNzMFlTY21nS3FFY0Z0YXh3RkVqRkgiXQ">
+        累计值漂移
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJEVE5RZ2Z1R2xzWjFuVnZ3NGFwWTEwIiwidzdKOXBXNXVQNkw2ZHBhODBxZ0R2ZCIsImFCQ2Z5OGk2RkxCTk9MdUhCbjJMZnEiXQ_cell">
+      <Paragraph id="ctc1_WyJEVE5RZ2Z1R2xzWjFuVnZ3NGFwWTEwIiwidzdKOXBXNXVQNkw2ZHBhODBxZ0R2ZCIsImFCQ2Z5OGk2RkxCTk9MdUhCbjJMZnEiXQ">
+        回写逻辑写错会让 `total_play_seconds` 与 `SUM(duration_seconds)` 不一致
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJEVE5RZ2Z1R2xzWjFuVnZ3NGFwWTEwIiwidzdKOXBXNXVQNkw2ZHBhODBxZ0R2ZCIsIlJBWTE4Q0E3eWZZOW9qS0Z6RXgzWTQiXQ_cell">
+      <Paragraph id="ctc1_WyJEVE5RZ2Z1R2xzWjFuVnZ3NGFwWTEwIiwidzdKOXBXNXVQNkw2ZHBhODBxZ0R2ZCIsIlJBWTE4Q0E3eWZZOW9qS0Z6RXgzWTQiXQ">
+        事务内差值回写 + 单测比对两者；后续可加一致性校验入口
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="76Vf7GpU2i0hDAwdvI62Qq">
+    <TableCell id="ctc1_WyJEVE5RZ2Z1R2xzWjFuVnZ3NGFwWTEwIiwiNzZWZjdHcFUyaTBoREF3ZHZJNjJRcSIsIkNzMFlTY21nS3FFY0Z0YXh3RkVqRkgiXQ_cell">
+      <Paragraph id="ctc1_WyJEVE5RZ2Z1R2xzWjFuVnZ3NGFwWTEwIiwiNzZWZjdHcFUyaTBoREF3ZHZJNjJRcSIsIkNzMFlTY21nS3FFY0Z0YXh3RkVqRkgiXQ">
+        迁移失败
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJEVE5RZ2Z1R2xzWjFuVnZ3NGFwWTEwIiwiNzZWZjdHcFUyaTBoREF3ZHZJNjJRcSIsImFCQ2Z5OGk2RkxCTk9MdUhCbjJMZnEiXQ_cell">
+      <Paragraph id="ctc1_WyJEVE5RZ2Z1R2xzWjFuVnZ3NGFwWTEwIiwiNzZWZjdHcFUyaTBoREF3ZHZJNjJRcSIsImFCQ2Z5OGk2RkxCTk9MdUhCbjJMZnEiXQ">
+        加列 + 加索引在 WAL 库上是轻量操作，但仍有失败可能
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJEVE5RZ2Z1R2xzWjFuVnZ3NGFwWTEwIiwiNzZWZjdHcFUyaTBoREF3ZHZJNjJRcSIsIlJBWTE4Q0E3eWZZOW9qS0Z6RXgzWTQiXQ_cell">
+      <Paragraph id="ctc1_WyJEVE5RZ2Z1R2xzWjFuVnZ3NGFwWTEwIiwiNzZWZjdHcFUyaTBoREF3ZHZJNjJRcSIsIlJBWTE4Q0E3eWZZOW9qS0Z6RXgzWTQiXQ">
+        迁移前由用户手动备份 `game_library.db`；失败时 `run_migrations` 报 `DatabaseError`，应用不启动但不损坏原库
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="S4ODxyKltYhsdhF1huoKly">
+    <TableCell id="ctc1_WyJEVE5RZ2Z1R2xzWjFuVnZ3NGFwWTEwIiwiUzRPRHh5S2x0WWhzZGhGMWh1b0tseSIsIkNzMFlTY21nS3FFY0Z0YXh3RkVqRkgiXQ_cell">
+      <Paragraph id="ctc1_WyJEVE5RZ2Z1R2xzWjFuVnZ3NGFwWTEwIiwiUzRPRHh5S2x0WWhzZGhGMWh1b0tseSIsIkNzMFlTY21nS3FFY0Z0YXh3RkVqRkgiXQ">
+        统计页拖慢启动
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJEVE5RZ2Z1R2xzWjFuVnZ3NGFwWTEwIiwiUzRPRHh5S2x0WWhzZGhGMWh1b0tseSIsImFCQ2Z5OGk2RkxCTk9MdUhCbjJMZnEiXQ_cell">
+      <Paragraph id="ctc1_WyJEVE5RZ2Z1R2xzWjFuVnZ3NGFwWTEwIiwiUzRPRHh5S2x0WWhzZGhGMWh1b0tseSIsImFCQ2Z5OGk2RkxCTk9MdUhCbjJMZnEiXQ">
+        全量扫描会话
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJEVE5RZ2Z1R2xzWjFuVnZ3NGFwWTEwIiwiUzRPRHh5S2x0WWhzZGhGMWh1b0tseSIsIlJBWTE4Q0E3eWZZOW9qS0Z6RXgzWTQiXQ_cell">
+      <Paragraph id="ctc1_WyJEVE5RZ2Z1R2xzWjFuVnZ3NGFwWTEwIiwiUzRPRHh5S2x0WWhzZGhGMWh1b0tseSIsIlJBWTE4Q0E3eWZZOW9qS0Z6RXgzWTQiXQ">
+        仅进入页面时查询；`all` 区间加 365 天上限
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+
+  <TableRow id="RI7jKCZ53UcfVS1KNJDQLA">
+    <TableCell id="ctc1_WyJEVE5RZ2Z1R2xzWjFuVnZ3NGFwWTEwIiwiUkk3aktDWjUzVWNmVlMxS05KRFFMQSIsIkNzMFlTY21nS3FFY0Z0YXh3RkVqRkgiXQ_cell">
+      <Paragraph id="ctc1_WyJEVE5RZ2Z1R2xzWjFuVnZ3NGFwWTEwIiwiUkk3aktDWjUzVWNmVlMxS05KRFFMQSIsIkNzMFlTY21nS3FFY0Z0YXh3RkVqRkgiXQ">
+        与自定义排序冲突
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJEVE5RZ2Z1R2xzWjFuVnZ3NGFwWTEwIiwiUkk3aktDWjUzVWNmVlMxS05KRFFMQSIsImFCQ2Z5OGk2RkxCTk9MdUhCbjJMZnEiXQ_cell">
+      <Paragraph id="ctc1_WyJEVE5RZ2Z1R2xzWjFuVnZ3NGFwWTEwIiwiUkk3aktDWjUzVWNmVlMxS05KRFFMQSIsImFCQ2Z5OGk2RkxCTk9MdUhCbjJMZnEiXQ">
+        用户误以为切换排序会改拖拽顺序
+      </Paragraph>
+    </TableCell>
+
+    <TableCell id="ctc1_WyJEVE5RZ2Z1R2xzWjFuVnZ3NGFwWTEwIiwiUkk3aktDWjUzVWNmVlMxS05KRFFMQSIsIlJBWTE4Q0E3eWZZOW9qS0Z6RXgzWTQiXQ_cell">
+      <Paragraph id="ctc1_WyJEVE5RZ2Z1R2xzWjFuVnZ3NGFwWTEwIiwiUkk3aktDWjUzVWNmVlMxS05KRFFMQSIsIlJBWTE4Q0E3eWZZOW9qS0Z6RXgzWTQiXQ">
+        `sort_order` 列在 `lastPlayed` 路径上完全不写；文档与 UI 提示明确
+      </Paragraph>
+    </TableCell>
+  </TableRow>
+</Table>
+
+<Paragraph id="7HlyUUT5TexjS5XEtZurwC">
+  <Mark bold>回滚方式</Mark>：新增列与索引不参与既有逻辑，回退只需移除新命令与新页面；\
+  旧版本程序读新库会忽略 `origin` 列，<Mark bold>前后版本可共存于同一数据库</Mark>。
+</Paragraph>
+KS_DOC_REVIEWS	AQPABa71qQWOwdDPK1Mlah	92672	https://www.workbuddy.cn/space/d/AQPABa71qQWOwdDPK1Mlah

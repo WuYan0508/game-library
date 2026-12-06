@@ -84,11 +84,13 @@ pub struct PlaySession {
     pub process_id: i64,
     pub process_start_identity: String,
     pub created_at: String,
+    /// 会话来源（ADR-25）：app = 应用计时，manual = 手动补记。
+    pub origin: String,
 }
 
 impl PlaySession {
     pub(crate) const COLUMNS: &'static str = "id, game_id, started_at, ended_at, duration_seconds, \
-         tracked_seconds, last_heartbeat_at, status, process_id, process_start_identity, created_at";
+         tracked_seconds, last_heartbeat_at, status, process_id, process_start_identity, created_at, origin";
 
     pub(crate) fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
@@ -103,6 +105,7 @@ impl PlaySession {
             process_id: row.get("process_id")?,
             process_start_identity: row.get("process_start_identity")?,
             created_at: row.get("created_at")?,
+            origin: row.get("origin")?,
         })
     }
 }
@@ -115,6 +118,8 @@ pub enum GameSort {
     CreatedAt,
     /// 用户在卡片视图里手动拖出的顺序（sort_order 列）。
     Custom,
+    /// 最近游玩（last_played_at，ADR-24）。方向固定降序，NULL 沉底。
+    LastPlayed,
 }
 
 impl GameSort {
@@ -124,6 +129,7 @@ impl GameSort {
             "playTime" => Ok(GameSort::PlayTime),
             "createdAt" => Ok(GameSort::CreatedAt),
             "custom" => Ok(GameSort::Custom),
+            "lastPlayed" => Ok(GameSort::LastPlayed),
             other => Err(AppError::invalid_argument(format!(
                 "不支持的排序字段：{other}"
             ))),
@@ -136,6 +142,7 @@ impl GameSort {
             GameSort::PlayTime => "total_play_seconds",
             GameSort::CreatedAt => "created_at",
             GameSort::Custom => "sort_order",
+            GameSort::LastPlayed => "last_played_at",
         }
     }
 }

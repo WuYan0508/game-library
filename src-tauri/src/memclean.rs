@@ -14,11 +14,11 @@ use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+use windows::core::PCWSTR;
 
 /// SystemMemoryListInformation 的 NtQuerySystemInformation 信息类别。
 const SYSTEM_MEMORY_LIST_INFORMATION: i32 = 80;
@@ -35,8 +35,11 @@ const SE_INCREASE_QUOTA_PRIVILEGE: u32 = 5;
 /// 提权子进程等待超时（毫秒）。
 const CHILD_WAIT_TIMEOUT_MS: u32 = 20_000;
 
-type NtSetSystemInformationFn =
-    unsafe extern "system" fn(system_information_class: i32, information: *mut core::ffi::c_void, length: u32) -> i32;
+type NtSetSystemInformationFn = unsafe extern "system" fn(
+    system_information_class: i32,
+    information: *mut core::ffi::c_void,
+    length: u32,
+) -> i32;
 type RtlAdjustPrivilegeFn = unsafe extern "system" fn(
     privilege: u32,
     enable: i32,
@@ -73,7 +76,9 @@ fn enable_privilege(privilege: u32) -> Result<(), String> {
     let mut was_enabled = 0i32;
     let status = unsafe { rtl_adjust_privilege(privilege, 1, 0, &mut was_enabled) };
     if status != 0 {
-        return Err(format!("启用特权 {privilege} 失败（NTSTATUS 0x{status:08X}）"));
+        return Err(format!(
+            "启用特权 {privilege} 失败（NTSTATUS 0x{status:08X}）"
+        ));
     }
     Ok(())
 }
@@ -82,7 +87,10 @@ fn enable_privilege(privilege: u32) -> Result<(), String> {
 /// 系统缓存收缩要 SeIncreaseQuotaPrivilege。
 fn enable_needed_privileges() -> Result<(), String> {
     let mut errors = Vec::new();
-    for privilege in [SE_PROFILE_SINGLE_PROCESS_PRIVILEGE, SE_INCREASE_QUOTA_PRIVILEGE] {
+    for privilege in [
+        SE_PROFILE_SINGLE_PROCESS_PRIVILEGE,
+        SE_INCREASE_QUOTA_PRIVILEGE,
+    ] {
         if let Err(err) = enable_privilege(privilege) {
             errors.push(err);
         }
@@ -95,14 +103,37 @@ fn enable_needed_privileges() -> Result<(), String> {
 }
 
 /// NtSetSystemInformation 封装。
-fn nt_set_system_information(class: i32, info: *mut core::ffi::c_void, len: u32) -> Result<(), String> {
-    let proc_addr = ntdll_proc("NtSetSystemInformation").ok_or("未找到 NtSetSystemInformation（ntdll）")?;
+fn nt_set_system_information(
+    class: i32,
+    info: *mut core::ffi::c_void,
+    len: u32,
+) -> Result<(), String> {
+    let proc_addr =
+        ntdll_proc("NtSetSystemInformation").ok_or("未找到 NtSetSystemInformation（ntdll）")?;
     let nt_set: NtSetSystemInformationFn = unsafe { std::mem::transmute(proc_addr) };
     let status = unsafe { nt_set(class, info, len) };
     if status != 0 {
-        return Err(format!("NtSetSystemInformation 失败（NTSTATUS 0x{status:08X}）"));
+        return Err(format!(
+            "NtSetSystemInformation 失败（NTSTATUS 0x{status:08X}）"
+        ));
     }
     Ok(())
+}
+
+/// 带一次重试的调用（内存管理器在系统繁忙时可能出现瞬时失败）。
+fn nt_set_system_information_with_retry(
+    class: i32,
+    info: *mut core::ffi::c_void,
+    len: u32,
+) -> Result<(), String> {
+    match nt_set_system_information(class, info, len) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            nt_set_system_information(class, info, len)
+                .map_err(|second| format!("{first}；重试仍失败（{second}）"))
+        }
+    }
 }
 
 /// 执行三步清理（需要已具备管理员权限）。返回 (优化前, 优化后, 失败步骤)。
@@ -114,7 +145,11 @@ fn perform_clean() -> Result<(u64, u64, Vec<String>), String> {
 
     // 1) 清空全部进程工作集
     let command = MEMORY_EMPTY_WORKING_SETS;
-    if let Err(err) = nt_set_system_information(SYSTEM_MEMORY_LIST_INFORMATION, &command as *const i32 as *mut _, std::mem::size_of::<i32>() as u32) {
+    if let Err(err) = nt_set_system_information_with_retry(
+        SYSTEM_MEMORY_LIST_INFORMATION,
+        &command as *const i32 as *mut _,
+        std::mem::size_of::<i32>() as u32,
+    ) {
         warnings.push(format!("进程工作集清理失败（{err}）"));
     }
 
@@ -130,13 +165,21 @@ fn perform_clean() -> Result<(u64, u64, Vec<String>), String> {
     let mut cache_info: SystemFileCacheInfo = unsafe { std::mem::zeroed() };
     cache_info.minimum_working_set = usize::MAX;
     cache_info.maximum_working_set = usize::MAX;
-    if let Err(err) = nt_set_system_information(SYSTEM_FILE_CACHE_INFORMATION, &cache_info as *const SystemFileCacheInfo as *mut _, std::mem::size_of::<SystemFileCacheInfo>() as u32) {
+    if let Err(err) = nt_set_system_information_with_retry(
+        SYSTEM_FILE_CACHE_INFORMATION,
+        &cache_info as *const SystemFileCacheInfo as *mut _,
+        std::mem::size_of::<SystemFileCacheInfo>() as u32,
+    ) {
         warnings.push(format!("系统缓存清理失败（{err}）"));
     }
 
     // 3) 清除备用页列表（最大降幅来源）
     let command = MEMORY_PURGE_STANDBY_LIST;
-    if let Err(err) = nt_set_system_information(SYSTEM_MEMORY_LIST_INFORMATION, &command as *const i32 as *mut _, std::mem::size_of::<i32>() as u32) {
+    if let Err(err) = nt_set_system_information_with_retry(
+        SYSTEM_MEMORY_LIST_INFORMATION,
+        &command as *const i32 as *mut _,
+        std::mem::size_of::<i32>() as u32,
+    ) {
         warnings.push(format!("备用页列表清理失败（{err}）"));
     }
 
@@ -191,7 +234,7 @@ fn write_result(path: &Path, payload: &str) -> std::io::Result<()> {
 
 /// 通过 ShellExecuteExW(runas) 拉起提权子进程并等待其完成，返回 (before_mb, after_mb)。
 pub fn optimize_with_elevation() -> Result<(u64, u64, Option<String>), String> {
-    use windows::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW, SEE_MASK_NOCLOSEPROCESS};
+    use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
     let exe = std::env::current_exe().map_err(|err| format!("无法定位应用路径: {err}"))?;
@@ -231,9 +274,8 @@ pub fn optimize_with_elevation() -> Result<(u64, u64, Option<String>), String> {
         let _ = CloseHandle(handle);
 
         // 结果文件是权威信息源 —— 子进程失败时也写入了具体 error，优先展示它
-        let raw = std::fs::read_to_string(&result_path).map_err(|_| {
-            format!("未读取到清理结果（子进程退出码 {exit_code}）")
-        })?;
+        let raw = std::fs::read_to_string(&result_path)
+            .map_err(|_| format!("未读取到清理结果（子进程退出码 {exit_code}）"))?;
         let _ = std::fs::remove_file(&result_path);
         let parsed: serde_json::Value =
             serde_json::from_str(raw.trim()).map_err(|_| "清理结果格式异常")?;
@@ -241,9 +283,18 @@ pub fn optimize_with_elevation() -> Result<(u64, u64, Option<String>), String> {
             return Err(error.to_string());
         }
 
-        let before = parsed.get("before").and_then(|v| v.as_u64()).ok_or("结果缺少 before")?;
-        let after = parsed.get("after").and_then(|v| v.as_u64()).ok_or("结果缺少 after")?;
-        let warn = parsed.get("warn").and_then(|v| v.as_str()).map(String::from);
+        let before = parsed
+            .get("before")
+            .and_then(|v| v.as_u64())
+            .ok_or("结果缺少 before")?;
+        let after = parsed
+            .get("after")
+            .and_then(|v| v.as_u64())
+            .ok_or("结果缺少 after")?;
+        let warn = parsed
+            .get("warn")
+            .and_then(|v| v.as_str())
+            .map(String::from);
         if exit_code != 0 {
             // 有结果但退出码非 0：结果可用，仍按异常报告
             return Err(format!("子进程异常退出（{exit_code}），但清理已部分完成"));
@@ -251,5 +302,3 @@ pub fn optimize_with_elevation() -> Result<(u64, u64, Option<String>), String> {
         Ok((before, after, warn))
     }
 }
-
-
