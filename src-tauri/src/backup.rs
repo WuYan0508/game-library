@@ -355,8 +355,30 @@ pub fn create_backup(
     tz_offset_minutes: i32,
     app: Option<&tauri::AppHandle>,
 ) -> AppResult<BackupInfo> {
+    // 公开入口：持任务互斥锁；恢复流程复用 create_backup_inner（已持锁）
     let _task_guard = acquire_task_lock()?;
+    create_backup_inner(
+        db,
+        data_dir,
+        kind,
+        app_version,
+        schema_version,
+        tz_offset_minutes,
+        app,
+    )
+}
 
+/// 创建备份的核心实现（须在持有任务锁时调用）。
+#[allow(clippy::too_many_arguments)]
+fn create_backup_inner(
+    db: &Db,
+    data_dir: &Path,
+    kind: BackupKind,
+    app_version: &str,
+    schema_version: i64,
+    tz_offset_minutes: i32,
+    app: Option<&tauri::AppHandle>,
+) -> AppResult<BackupInfo> {
     let now = Utc::now();
     // 同一秒内可能连续创建（手动连点 / 恢复 + 补偿备份）：毫秒递增去重
     let mut dir_name = utc_dir_name(now);
@@ -790,6 +812,260 @@ fn emit_changed(app: Option<&tauri::AppHandle>) {
 // 测试
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// 恢复（阶段 D，ADR：restore-implementation §6）
+// ---------------------------------------------------------------------------
+
+/// 恢复结果摘要。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreResult {
+    pub backup_id: String,
+    pub created_at: String,
+    pub games_count: i64,
+}
+
+/// 主库路径。
+fn main_db_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(crate::DB_FILE_NAME)
+}
+
+/// 删除主库的 WAL 旁生文件（防止重开连接读到旧日志）。
+fn remove_wal_sidecars(data_dir: &Path) {
+    let stem = main_db_path(data_dir);
+    for suffix in ["-wal", "-shm"] {
+        let path = PathBuf::from(format!("{}{}", stem.display(), suffix));
+        if path.exists() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// 恢复前置校验（不触碰数据）：manifest 格式 / 完整性 / 资源 / schema 版本。
+/// 未来 schema（> 当前程序支持）拒绝；旧 schema 允许（reopen 时自动迁移）。
+fn precheck_backup(dir: &Path, current_schema_version: i64) -> AppResult<Manifest> {
+    let manifest = read_manifest(dir)?;
+    if manifest.database_integrity != "ok" {
+        return Err(AppError::invalid_argument(format!(
+            "备份完整性检查未通过（{}），不可恢复",
+            manifest.database_integrity
+        )));
+    }
+    if manifest.foreign_key_check != "ok" {
+        return Err(AppError::invalid_argument(format!(
+            "备份外键检查异常（{}），不可恢复",
+            manifest.foreign_key_check
+        )));
+    }
+    if !manifest.verified {
+        return Err(AppError::invalid_argument(
+            "该备份未通过完整性校验，不可恢复",
+        ));
+    }
+    if !dir.join(crate::DB_FILE_NAME).is_file() {
+        return Err(AppError::not_found("备份中缺少数据库快照"));
+    }
+    if let Err(detail) = verify_assets_against_manifest(dir, &manifest)? {
+        return Err(AppError::invalid_argument(format!(
+            "备份资源校验失败：{detail}"
+        )));
+    }
+    if manifest.database_schema_version > current_schema_version {
+        return Err(AppError::invalid_argument(format!(
+            "备份来自更高版本（数据结构 v{} > 当前程序支持 v{current_schema_version}），请先升级游戏库",
+            manifest.database_schema_version
+        )));
+    }
+    Ok(manifest)
+}
+
+/// 把一份已验证备份的库与资源放置到 data_dir（调用方保证连接已关闭）。
+fn place_backup_content(dir: &Path, data_dir: &Path, manifest: &Manifest) -> AppResult<()> {
+    remove_wal_sidecars(data_dir);
+    let target_db = main_db_path(data_dir);
+    std::fs::copy(dir.join(crate::DB_FILE_NAME), &target_db)
+        .map_err(|err| AppError::database("放置数据库快照失败").with_detail(err.to_string()))?;
+
+    for sub in ["covers", "icons"] {
+        std::fs::create_dir_all(data_dir.join(sub))
+            .map_err(|err| AppError::database("创建资源目录失败").with_detail(err.to_string()))?;
+    }
+    for asset in &manifest.assets {
+        let source = dir.join("resources").join(&asset.relative_path);
+        let target = data_dir.join(&asset.relative_path);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|err| {
+                AppError::database("创建资源目录失败").with_detail(err.to_string())
+            })?;
+        }
+        // 先写临时文件再重命名，避免半份文件
+        let temp = target.with_extension("restore-tmp");
+        std::fs::copy(&source, &temp).map_err(|err| {
+            AppError::database("放置资源失败")
+                .with_detail(format!("{}: {err}", asset.relative_path))
+        })?;
+        std::fs::rename(&temp, &target).map_err(|err| {
+            AppError::database("放置资源失败")
+                .with_detail(format!("{}: {err}", asset.relative_path))
+        })?;
+    }
+    Ok(())
+}
+
+/// 回滚：用恢复前安全备份把库与资源放回去（恢复任一步失败时调用）。
+fn rollback_to_pre_restore(
+    db: &Db,
+    data_dir: &Path,
+    pre_dir: &Path,
+    pre_manifest: &Manifest,
+    staging: &Path,
+) -> AppResult<()> {
+    log::error!("开始回滚到恢复前状态");
+    db.close();
+    // 移除恢复放置的残局
+    let _ = std::fs::remove_file(main_db_path(data_dir));
+    let _ = std::fs::remove_dir_all(data_dir.join("covers"));
+    let _ = std::fs::remove_dir_all(data_dir.join("icons"));
+    remove_wal_sidecars(data_dir);
+    // 放回恢复前内容
+    place_backup_content(pre_dir, data_dir, pre_manifest)?;
+    db.reopen(&main_db_path(data_dir))?;
+    let integrity: String = db.with_conn(|conn| {
+        conn.query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .map_err(|err| AppError::database("回滚后完整性检查失败").with_detail(err.to_string()))
+    })?;
+    if integrity != "ok" {
+        return Err(AppError::database(format!(
+            "回滚后完整性检查未通过：{integrity}"
+        )));
+    }
+    let _ = std::fs::remove_dir_all(staging);
+    log::info!("回滚完成，已恢复到恢复前状态");
+    Ok(())
+}
+
+/// 恢复指定备份（ADR-31 系约束：活动会话互斥、恢复前安全备份、失败回滚）。
+///
+/// `has_active_sessions` 由命令层经 `SessionManager::active_sessions()` 计算。
+#[allow(clippy::too_many_arguments)]
+pub fn restore_backup(
+    db: &Db,
+    data_dir: &Path,
+    has_active_sessions: bool,
+    id: &str,
+    app_version: &str,
+    current_schema_version: i64,
+    tz_offset_minutes: i32,
+    app: Option<&tauri::AppHandle>,
+) -> AppResult<RestoreResult> {
+    // 全程持任务锁：阻止自动备份与手动备份插队
+    let _task_guard = acquire_task_lock()?;
+
+    // 1) 前置拒绝：活动会话互斥（不触碰数据）
+    if has_active_sessions {
+        return Err(AppError::invalid_argument(
+            "有游戏正在计时，请先停止计时后再恢复",
+        ));
+    }
+
+    // 2) 前置校验（不触碰数据）
+    let dir = backup_dir_of(data_dir, id)?;
+    let manifest = precheck_backup(&dir, current_schema_version)?;
+
+    // 3) 恢复前安全备份（必须验证通过，失败则终止恢复）
+    let pre = create_backup_inner(
+        db,
+        data_dir,
+        BackupKind::PreRestore,
+        app_version,
+        current_schema_version,
+        tz_offset_minutes,
+        app,
+    )?;
+    let pre_dir = backup_dir_of(data_dir, &pre.id)?;
+    let pre_manifest = read_manifest(&pre_dir)?;
+    if !pre_manifest.verified {
+        return Err(AppError::database("恢复前安全备份未能通过校验，恢复已终止"));
+    }
+
+    // 4) 暂存区
+    let staging =
+        backups_dir(data_dir).join(format!(".restore-staging-{}", utc_dir_name(Utc::now())));
+    std::fs::create_dir_all(&staging)
+        .map_err(|err| AppError::database("创建暂存区失败").with_detail(err.to_string()))?;
+
+    // 5) 恢复主体（失败 → 回滚）
+    let result = (|| -> AppResult<RestoreResult> {
+        // 5a) 关闭连接（释放文件句柄）
+        db.close();
+        // 5b) 当前文件移入暂存区；清掉 WAL 旁生文件
+        let current_db = main_db_path(data_dir);
+        if current_db.is_file() {
+            std::fs::rename(&current_db, staging.join("removed-game_library.db")).map_err(
+                |err| AppError::database("移出当前数据库失败").with_detail(err.to_string()),
+            )?;
+        }
+        for sub in ["covers", "icons"] {
+            let source = data_dir.join(sub);
+            if source.is_dir() {
+                std::fs::rename(&source, staging.join(sub)).map_err(|err| {
+                    AppError::database("移出资源目录失败").with_detail(err.to_string())
+                })?;
+            }
+        }
+        remove_wal_sidecars(data_dir);
+        // 5c) 放置恢复内容
+        place_backup_content(&dir, data_dir, &manifest)?;
+        // 5d) 重开连接（自动迁移到最新 schema）
+        db.reopen(&main_db_path(data_dir))?;
+        // 5e) 重开校验
+        let integrity: String = db.with_conn(|conn| {
+            conn.query_row("PRAGMA integrity_check", [], |row| row.get(0))
+                .map_err(|err| {
+                    AppError::database("恢复后完整性检查失败").with_detail(err.to_string())
+                })
+        })?;
+        if integrity != "ok" {
+            return Err(AppError::database(format!(
+                "恢复后完整性检查未通过：{integrity}"
+            )));
+        }
+        let games_count: i64 = db.with_conn(|conn| {
+            conn.query_row("SELECT COUNT(*) FROM games", [], |row| row.get(0))
+                .map_err(|err| AppError::database("读取游戏数量失败").with_detail(err.to_string()))
+        })?;
+        // 5f) 清理暂存区
+        let _ = std::fs::remove_dir_all(&staging);
+        // 5g) 事件：前端全量重载 + 备份列表变化（新增了 pre_restore 备份）
+        if let Some(app) = app {
+            if let Err(err) = app.emit("data://restored", ()) {
+                log::warn!("发送恢复事件失败：{err}");
+            }
+        }
+        emit_changed(app);
+        Ok(RestoreResult {
+            backup_id: id.to_string(),
+            created_at: manifest.created_at.clone(),
+            games_count,
+        })
+    })();
+
+    if let Err(restore_err) = result {
+        // 回滚：恢复前安全备份 → 库与资源放回
+        if let Err(rollback_err) =
+            rollback_to_pre_restore(db, data_dir, &pre_dir, &pre_manifest, &staging)
+        {
+            log::error!(
+                "回滚也失败（{}）—— 请从 backups/pre-restore/ 手动恢复",
+                rollback_err.message()
+            );
+        }
+        emit_changed(app);
+        return Err(restore_err);
+    }
+    Ok(result.expect("有值"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -815,6 +1091,226 @@ mod tests {
 
     fn date(y: i32, m: u32, d: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, d).expect("测试日期合法")
+    }
+
+    /// 调度判定：同日不重复、跨日触发、缺失视为从未、脏数据视为从未。
+    /// 端到端恢复：备份 → 数据变动（加游戏乙 + 新资源）→ 恢复 → 回到备份点。
+    #[test]
+    fn restore_round_trip() {
+        let base = std::env::temp_dir().join(format!("gamelibrary-restore-{}", sessions::new_id()));
+        std::fs::create_dir_all(&base).expect("建测试目录");
+        let db_path = base.join(crate::DB_FILE_NAME);
+        let db = Db::open(&db_path).expect("文件库");
+
+        // 状态 A：游戏甲 + 资源 a
+        std::fs::create_dir_all(base.join("covers")).expect("建 covers");
+        std::fs::create_dir_all(base.join("icons")).expect("建 icons");
+        std::fs::write(base.join("covers").join("a.png"), b"cover-a").expect("写 a");
+        std::fs::write(base.join("icons").join("a.png"), b"icon-a").expect("写 a");
+        let game_a = db
+            .with_conn(|conn| games::insert(conn, &sample("游戏甲", "C:\\a.exe")))
+            .expect("插入甲");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE games SET cover_path = 'covers/a.png', icon_path = 'icons/a.png' WHERE id = ?1",
+                params![game_a.id],
+            )
+            .expect("绑定 a");
+            Ok(())
+        })
+        .expect("更新失败");
+
+        let backup =
+            create_backup(&db, &base, BackupKind::Manual, "2.4.0", 3, 480, None).expect("备份 A");
+
+        // 状态 B：多一个游戏乙 + 新资源 b
+        std::fs::write(base.join("covers").join("b.png"), b"cover-b").expect("写 b");
+        let game_b = db
+            .with_conn(|conn| games::insert(conn, &sample("游戏乙", "C:\\b.exe")))
+            .expect("插入乙");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE games SET cover_path = 'covers/b.png' WHERE id = ?1",
+                params![game_b.id],
+            )
+            .expect("绑定 b");
+            Ok(())
+        })
+        .expect("更新失败");
+        let games_before: i64 = db
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM games", [], |row| row.get(0))
+                    .map_err(|err| AppError::database("计数失败").with_detail(err.to_string()))
+            })
+            .expect("计数");
+        assert_eq!(games_before, 2);
+
+        // 恢复到状态 A
+        let result = restore_backup(&db, &base, false, &backup.id, "2.4.0", 3, 480, None)
+            .expect("恢复应成功");
+        assert_eq!(result.games_count, 1); // 回到备份点
+        assert_eq!(result.backup_id, backup.id);
+
+        // 断言回退：乙消失、甲还在、资源 b 被移除、a 回来
+        let names: Vec<String> = db
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare("SELECT name FROM games ORDER BY name")
+                    .expect("准备查询");
+                let rows = stmt
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .expect("查询游戏名");
+                Ok(rows.flatten().collect())
+            })
+            .expect("查询失败");
+        assert_eq!(names, vec!["游戏甲".to_string()]);
+        assert!(
+            !base.join("covers").join("b.png").exists(),
+            "状态 B 的资源应随回退移除"
+        );
+        assert!(
+            base.join("covers").join("a.png").exists(),
+            "状态 A 的资源应恢复"
+        );
+        // 注：reopen 后连接处于打开状态，WAL 旁生文件会重新创建 —— 属正常现象；
+        // 「旧旁生文件被清理」由 place_backup_content 内的 remove_wal_sidecars 保证。
+
+        // 暂存区已清理
+        let staging_exists = std::fs::read_dir(base.join("backups"))
+            .expect("读 backups")
+            .flatten()
+            .any(|e| {
+                e.file_name()
+                    .into_string()
+                    .unwrap_or_default()
+                    .starts_with(".restore-staging")
+            });
+        assert!(!staging_exists, "暂存区应已清理");
+
+        // 恢复前安全备份存在且不被轮换清理
+        let pre_count = list_backups(&base)
+            .expect("列表")
+            .iter()
+            .filter(|i| i.kind == "pre_restore")
+            .count();
+        assert!(pre_count >= 1);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 拒绝：未来 schema / 活动会话 / 未验证备份 —— 数据不被触碰。
+    #[test]
+    fn restore_refusals_leave_data_untouched() {
+        let base = std::env::temp_dir().join(format!("gamelibrary-refuse-{}", sessions::new_id()));
+        std::fs::create_dir_all(&base).expect("建测试目录");
+        let db_path = base.join(crate::DB_FILE_NAME);
+        let db = Db::open(&db_path).expect("文件库");
+        let game = db
+            .with_conn(|conn| games::insert(conn, &sample("守门游戏", "C:\\g.exe")))
+            .expect("插入游戏");
+
+        let backup =
+            create_backup(&db, &base, BackupKind::Manual, "2.4.0", 3, 480, None).expect("备份");
+        let dir = backup_dir_of(&base, &backup.id).expect("目录");
+
+        // 场景一：未来 schema
+        let manifest_path = dir.join("manifest.json");
+        let raw = std::fs::read_to_string(&manifest_path).expect("读 manifest");
+        let mut manifest: Manifest = serde_json::from_str(&raw).expect("解析");
+        manifest.database_schema_version = 99;
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_string(&manifest).expect("写 manifest"),
+        )
+        .expect("写回");
+        let err = restore_backup(&db, &base, false, &backup.id, "2.4.0", 3, 480, None)
+            .expect_err("未来 schema 应拒绝");
+        assert!(err.message().contains("更高版本"));
+
+        // 场景二：活动会话
+        let err = restore_backup(&db, &base, true, &backup.id, "2.4.0", 3, 480, None)
+            .expect_err("活动会话应拒绝");
+        assert!(err.message().contains("请先停止计时"));
+
+        // 场景三：未验证备份（verified = false）
+        let raw = std::fs::read_to_string(&manifest_path).expect("读 manifest");
+        let mut manifest: Manifest = serde_json::from_str(&raw).expect("解析");
+        manifest.database_schema_version = 3;
+        manifest.verified = false;
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_string(&manifest).expect("写 manifest"),
+        )
+        .expect("写回");
+        let err = restore_backup(&db, &base, false, &backup.id, "2.4.0", 3, 480, None)
+            .expect_err("未验证备份应拒绝");
+        assert!(err.message().contains("不可恢复"));
+
+        // 数据未被触碰
+        let still = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM games WHERE id = ?1",
+                    params![game.id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(|err| AppError::database("核验失败").with_detail(err.to_string()))
+            })
+            .expect("核验失败");
+        assert_eq!(still, 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 回滚：恢复中途失败后的残局 → rollback 恢复到恢复前状态。
+    #[test]
+    fn rollback_restores_previous_state() {
+        let base =
+            std::env::temp_dir().join(format!("gamelibrary-rollback-{}", sessions::new_id()));
+        std::fs::create_dir_all(&base).expect("建测试目录");
+        let db_path = base.join(crate::DB_FILE_NAME);
+        let db = Db::open(&db_path).expect("文件库");
+        std::fs::create_dir_all(base.join("icons")).expect("建 icons");
+        std::fs::write(base.join("icons").join("a.png"), b"icon-a").expect("写 a");
+        let game = db
+            .with_conn(|conn| games::insert(conn, &sample("回滚目标", "C:\\g.exe")))
+            .expect("插入游戏");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE games SET icon_path = 'icons/a.png' WHERE id = ?1",
+                params![game.id],
+            )
+            .expect("绑定 a");
+            Ok(())
+        })
+        .expect("更新失败");
+
+        let backup =
+            create_backup(&db, &base, BackupKind::Manual, "2.4.0", 3, 480, None).expect("备份");
+        let dir = backup_dir_of(&base, &backup.id).expect("目录");
+        let manifest = read_manifest(&dir).expect("manifest");
+
+        // 破坏现场（模拟恢复中途失败）：清空 games + 删资源目录
+        db.with_conn(|conn| {
+            conn.execute("DELETE FROM games", []).expect("清空 games");
+            Ok(())
+        })
+        .expect("破坏失败");
+        let _ = std::fs::remove_dir_all(base.join("icons"));
+
+        // 回滚
+        let staging = backups_dir(&base).join(".restore-staging-test");
+        std::fs::create_dir_all(&staging).expect("建暂存区");
+        rollback_to_pre_restore(&db, &base, &dir, &manifest, &staging).expect("回滚应成功");
+
+        let games: i64 = db
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM games", [], |row| row.get(0))
+                    .map_err(|err| AppError::database("计数失败").with_detail(err.to_string()))
+            })
+            .expect("计数");
+        assert_eq!(games, 1, "games 应恢复");
+        assert!(base.join("icons").join("a.png").exists(), "资源应恢复");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// 调度判定：同日不重复、跨日触发、缺失视为从未、脏数据视为从未。

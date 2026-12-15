@@ -6,6 +6,7 @@ use tauri::{AppHandle, State};
 use crate::backup;
 use crate::database::Db;
 use crate::error::{AppError, AppResult};
+use crate::tracker::session::SessionManager;
 
 fn local_tz_offset_minutes() -> i32 {
     chrono::Local::now().offset().local_minus_utc() / 60
@@ -89,3 +90,24 @@ pub fn open_backup_dir(app: AppHandle) -> AppResult<String> {
 
 /// `app_data_dir` 从 commands::mod 导入（与现有命令一致）。
 use crate::commands::app_data_dir;
+
+/// 恢复指定备份（活动会话互斥、恢复前安全备份、失败回滚）。
+#[tauri::command]
+pub fn restore_backup(
+    app: AppHandle,
+    db: State<'_, Db>,
+    sessions: State<'_, SessionManager>,
+    id: String,
+) -> AppResult<backup::RestoreResult> {
+    let has_active = !sessions.active_sessions().is_empty();
+    backup::restore_backup(
+        &db,
+        &app_data_dir(&app)?,
+        has_active,
+        &id,
+        &app_version_of(&app),
+        i64::from(crate::database::CURRENT_SCHEMA_VERSION),
+        local_tz_offset_minutes(),
+        Some(&app),
+    )
+}
