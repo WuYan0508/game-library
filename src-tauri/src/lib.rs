@@ -7,6 +7,7 @@
 // 本项目是应用 crate、不对外发布，因此不构成封装负担；
 // 反过来说，**把会话生命周期测试放进集成测试是必需的** —— 编进 lib 测试目标后
 // 测试二进制会加载失败（见 tests/session_manager.rs 顶部说明）。
+pub mod backup;
 pub mod commands;
 pub mod covers;
 pub mod database;
@@ -34,7 +35,7 @@ use tracker::session::SessionManager;
 const MANAGED_SUBDIRS: [&str; 2] = ["covers", "icons"];
 
 /// 数据库文件名，位于应用数据目录下。
-const DB_FILE_NAME: &str = "game_library.db";
+pub(crate) const DB_FILE_NAME: &str = "game_library.db";
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -142,6 +143,9 @@ pub fn run() {
             tray.build(app)?;
             update_tray_menu(app.handle());
             log::info!("系统托盘已就绪");
+
+            // 自动备份调度：60s 首查 + 每 5 分钟轮询判定（backup-restore-design §4.2）
+            crate::backup::start_scheduler(app.handle().clone());
 
             Ok(())
         })

@@ -12,6 +12,7 @@ use tauri::{AppHandle, Manager};
 
 use crate::error::{AppError, AppResult};
 
+pub mod backup;
 pub mod covers;
 pub mod discovery;
 pub mod games;

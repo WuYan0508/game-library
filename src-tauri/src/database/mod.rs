@@ -140,7 +140,7 @@ fn migrations() -> Migrations<'static> {
 }
 
 /// 当前迁移集对应的 schema 版本（每新增一个迁移文件必须同步 +1）。
-const CURRENT_SCHEMA_VERSION: i32 = 3;
+pub(crate) const CURRENT_SCHEMA_VERSION: i32 = 3;
 
 fn run_migrations(conn: &mut Connection) -> AppResult<()> {
     // 前向兼容防护：库比程序新（旧版程序打开被新版迁移过的库）时，
