@@ -37,6 +37,25 @@ export function useStats() {
     void load(range);
   }, [range, load]);
 
+  // 恢复成功 → 全量重拉（backup-restore 阶段 E）
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void listen("data://restored", () => {
+      void load(range, true);
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [range, load]);
+
   // 会话结束 → 静默重拉（页面已卸载时监听随之解除）
   useEffect(() => {
     let disposed = false;

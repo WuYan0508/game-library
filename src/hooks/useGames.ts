@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { describeError, gameApi } from "../services/gameApi";
 import type { Game, GameSortField, SortOrder } from "../types/game";
 
@@ -26,6 +27,25 @@ export function useGames(
 
   const reload = useCallback(() => {
     setReloadToken((token) => token + 1);
+  }, []);
+
+  // 恢复成功后前端全量重载（backup-restore 阶段 E）
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void listen("data://restored", () => {
+      setReloadToken((token) => token + 1);
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   }, []);
 
   useEffect(() => {

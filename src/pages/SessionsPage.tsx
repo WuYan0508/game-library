@@ -137,6 +137,26 @@ export default function SessionsPage({
     void loadFirstPage();
   }, [loadFirstPage]);
 
+  // 恢复成功 → 回第一页（backup-restore 阶段 E）
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void listen("data://restored", () => {
+      setFocusedIndex(null);
+      void loadFirstPage();
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [loadFirstPage]);
+
   // 会话结束 → 静默刷新（保持游标会破坏日小计一致性，直接回第一页）
   useEffect(() => {
     let disposed = false;

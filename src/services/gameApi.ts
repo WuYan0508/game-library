@@ -24,6 +24,12 @@ import type {
 import type { AppError, AppDataPath, AppInfo } from "../types/system";
 import type { PlayStats, StatsRange } from "../types/stats";
 import type {
+  BackupDetails,
+  BackupInfo,
+  BackupSettings,
+  RestoreResult,
+} from "../types/backup";
+import type {
   DeleteSessionResult,
   ManualSessionInput,
   SessionListItem,
@@ -181,6 +187,46 @@ export const gameApi = {
   /** 统计页主查询。 */
   getPlayStats(range: StatsRange): Promise<PlayStats> {
     return invoke<PlayStats>("get_play_stats", { range });
+  },
+
+  /** 手动立即备份。 */
+  createBackup(): Promise<BackupInfo> {
+    return invoke<BackupInfo>("create_backup");
+  },
+
+  /** 列出全部备份。 */
+  listBackups(): Promise<BackupInfo[]> {
+    return invoke<BackupInfo[]>("list_backups");
+  },
+
+  /** 备份详情（含 manifest 与资源清单）。 */
+  getBackupDetails(id: string): Promise<BackupDetails> {
+    return invoke<BackupDetails>("get_backup_details", { id });
+  },
+
+  /** 恢复指定备份（有活动会话时后端拒绝）。 */
+  restoreBackup(id: string): Promise<RestoreResult> {
+    return invoke<RestoreResult>("restore_backup", { id });
+  },
+
+  /** 删除一份备份。 */
+  deleteBackup(id: string): Promise<void> {
+    return invoke<void>("delete_backup", { id });
+  },
+
+  /** 读取备份设置。 */
+  getBackupSettings(): Promise<BackupSettings> {
+    return invoke<BackupSettings>("get_backup_settings");
+  },
+
+  /** 更新备份设置（保留份数只支持 7 / 14 / 30）。 */
+  updateBackupSettings(autoEnabled: boolean, keepCount: number): Promise<void> {
+    return invoke<void>("update_backup_settings", { autoEnabled, keepCount });
+  },
+
+  /** 在资源管理器中打开备份目录。 */
+  openBackupDir(): Promise<string> {
+    return invoke<string>("open_backup_dir");
   },
 
   /** 内存优化（触发提权子进程，Mem Reduct 同款三步清理）。warn = 部分步骤失败说明。 */

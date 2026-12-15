@@ -19,9 +19,37 @@ import { useGamepadDialog } from "../hooks/useGamepadDialog";
 import { gameApi } from "../services/gameApi";
 import { toUserMessage } from "../services/errorMessages";
 import { pushToast } from "../services/toastStore";
+import { listen } from "@tauri-apps/api/event";
+import BackupConfirmDialog from "../components/BackupConfirmDialog";
+import type { BackupInfo, BackupSettings } from "../types/backup";
 import styles from "./SettingsPage.module.css";
 import ChangelogDialog from "../components/ChangelogDialog";
 import UpdateChecker from "../components/UpdateChecker";
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) {
+    return `${bytes} B`;
+  }
+  if (bytes < 1024 * 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatStamp(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) {
+    return "—";
+  }
+  return date.toLocaleString("zh-CN", {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+}
 
 interface SettingsPageProps {
   onBack: () => void;
@@ -59,6 +87,15 @@ export default function SettingsPage({ onBack }: SettingsPageProps) {
   );
   const [gamepadName, setGamepadName] = useState<string | null>(null);
   const [version, setVersion] = useState<string | null>(null);
+  // 数据安全 · 备份与恢复（阶段 E）
+  const [backupSettings, setBackupSettings] =
+    useState<BackupSettings | null>(null);
+  const [backups, setBackups] = useState<BackupInfo[] | null>(null);
+  const [creatingBackup, setCreatingBackup] = useState(false);
+  const [restoringId, setRestoringId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [confirmRestore, setConfirmRestore] = useState<BackupInfo | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<BackupInfo | null>(null);
   const [changelogOpen, setChangelogOpen] = useState(false);
   const [reextracting, setReextracting] = useState(false);
   const [reextractResult, setReextractResult] = useState<string | null>(null);
@@ -182,6 +219,130 @@ export default function SettingsPage({ onBack }: SettingsPageProps) {
     }, 1000);
     return () => window.clearInterval(timer);
   }, []);
+
+  // ---- 数据安全 · 备份与恢复（阶段 E）----
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    const load = async () => {
+      try {
+        const [settings, list] = await Promise.all([
+          gameApi.getBackupSettings(),
+          gameApi.listBackups(),
+        ]);
+        if (disposed) {
+          return;
+        }
+        setBackupSettings(settings);
+        setBackups(list);
+      } catch (err) {
+        if (!disposed) {
+          pushToast(toUserMessage(err));
+        }
+      }
+    };
+    void load();
+    void listen("backup://changed", () => {
+      void load();
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  async function runManualBackup() {
+    setCreatingBackup(true);
+    try {
+      const info = await gameApi.createBackup();
+      pushToast(`已备份（${formatBytes(info.databaseSizeBytes + info.resourcesSizeBytes)}）`, "info");
+      setBackups(await gameApi.listBackups());
+    } catch (err) {
+      pushToast(toUserMessage(err));
+    } finally {
+      setCreatingBackup(false);
+    }
+  }
+
+  async function changeAutoEnabled(value: boolean) {
+    if (backupSettings === null) {
+      return;
+    }
+    try {
+      await gameApi.updateBackupSettings(value, backupSettings.keepCount);
+      setBackupSettings({ ...backupSettings, autoEnabled: value });
+      pushToast(value ? "已开启自动备份" : "已关闭自动备份", "info");
+    } catch (err) {
+      pushToast(toUserMessage(err));
+    }
+  }
+
+  async function changeKeepCount(count: number) {
+    if (backupSettings === null) {
+      return;
+    }
+    try {
+      await gameApi.updateBackupSettings(backupSettings.autoEnabled, count);
+      setBackupSettings({ ...backupSettings, keepCount: count });
+      pushToast(`保留份数已设为 ${count}`, "info");
+    } catch (err) {
+      pushToast(toUserMessage(err));
+    }
+  }
+
+  async function runRestore(info: BackupInfo) {
+    setConfirmRestore(null);
+    setRestoringId(info.id);
+    try {
+      const result = await gameApi.restoreBackup(info.id);
+      pushToast(
+        `已恢复：当前游戏库回退到该备份（${result.gamesCount} 个游戏）`,
+        "info",
+      );
+      setBackups(await gameApi.listBackups());
+    } catch (err) {
+      pushToast(toUserMessage(err));
+    } finally {
+      setRestoringId(null);
+    }
+  }
+
+  async function runDelete(info: BackupInfo) {
+    setConfirmDelete(null);
+    setDeletingId(info.id);
+    try {
+      await gameApi.deleteBackup(info.id);
+      pushToast("已删除该份备份", "info");
+      setBackups(await gameApi.listBackups());
+    } catch (err) {
+      pushToast(toUserMessage(err));
+    } finally {
+      setDeletingId(null);
+    }
+  }
+
+  async function checkBackup(info: BackupInfo) {
+    try {
+      const details = await gameApi.getBackupDetails(info.id);
+      if (details.info.status === "verified" && details.manifest.verified) {
+        pushToast(
+          `校验通过：数据库 ${details.manifest.databaseIntegrity}，资源 ${details.manifest.assets.length} 项`,
+          "info",
+        );
+      } else {
+        pushToast(`校验发现问题：该备份标记为 ${details.info.status}`, "info");
+      }
+    } catch (err) {
+      pushToast(toUserMessage(err));
+    }
+  }
 
   return (
     <div ref={pageRef} className={styles.page}>
@@ -345,6 +506,158 @@ export default function SettingsPage({ onBack }: SettingsPageProps) {
         </section>
 
         <section className={styles.section}>
+          <h2 className={styles.sectionTitle}>数据安全 · 备份与恢复</h2>
+          <div className={styles.sectionBody}>
+            <div className={styles.settingRow}>
+              <div className={styles.settingText}>
+                <span className={styles.settingLabel}>自动备份</span>
+                <span className={styles.settingDesc}>
+                  每日本地 02:00 检查一次，当日未备份会在启动后补做；保留最近{" "}
+                  {backupSettings?.keepCount ?? 14} 份
+                </span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={backupSettings?.autoEnabled ?? true}
+                aria-label="自动备份"
+                className={
+                  (backupSettings?.autoEnabled ?? true)
+                    ? `${styles.switch} ${styles.switchOn}`
+                    : styles.switch
+                }
+                onClick={() => void changeAutoEnabled(!(backupSettings?.autoEnabled ?? true))}
+              >
+                <span className={styles.switchKnob} />
+              </button>
+            </div>
+
+            <div className={styles.settingRow}>
+              <div className={styles.settingText}>
+                <span className={styles.settingLabel}>保留份数</span>
+                <span className={styles.settingDesc}>
+                  最近成功备份：{" "}
+                  {backups !== null && backups.length > 0
+                    ? formatStamp(backups[0].createdAt)
+                    : "还没有备份"}
+                </span>
+              </div>
+              <div className={styles.keepRow}>
+                {[7, 14, 30].map((count) => (
+                  <button
+                    key={count}
+                    type="button"
+                    className={
+                      backupSettings?.keepCount === count
+                        ? `${styles.keepOption} ${styles.keepOptionActive}`
+                        : styles.keepOption
+                    }
+                    onClick={() => void changeKeepCount(count)}
+                  >
+                    {count} 份
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className={styles.settingRow}>
+              <div className={styles.settingText}>
+                <span className={styles.settingLabel}>立即备份</span>
+                <span className={styles.settingDesc}>
+                  备份当前游戏库与封面图标（存放于应用数据目录的 backups 文件夹）
+                </span>
+              </div>
+              <button
+                className={styles.actionButton}
+                type="button"
+                disabled={creatingBackup}
+                onClick={() => void runManualBackup()}
+              >
+                {creatingBackup ? "备份中…" : "立即备份"}
+              </button>
+            </div>
+
+            <div className={styles.settingRow}>
+              <div className={styles.settingText}>
+                <span className={styles.settingLabel}>备份列表</span>
+                <span className={styles.settingDesc}>
+                  恢复会替换当前游戏库；主题、通透模式、手柄与排序等界面设置不受影响
+                </span>
+              </div>
+              <button
+                className={styles.actionButton}
+                type="button"
+                onClick={() => void gameApi.openBackupDir()}
+              >
+                打开目录
+              </button>
+            </div>
+
+            <div className={styles.backupList}>
+              {backups === null ? (
+                <p className={styles.backupEmpty}>加载中…</p>
+              ) : backups.length === 0 ? (
+                <p className={styles.backupEmpty}>还没有备份 —— 点击「立即备份」创建第一份。</p>
+              ) : (
+                backups.map((backup) => (
+                  <div key={backup.id} className={styles.backupRow}>
+                    <div className={styles.backupInfo}>
+                      <span className={styles.backupStamp}>
+                        {formatStamp(backup.createdAt)}
+                      </span>
+                      <span className={styles.kindBadge} data-kind={backup.kind}>
+                        {backup.kind === "auto"
+                          ? "自动"
+                          : backup.kind === "manual"
+                            ? "手动"
+                            : "恢复前"}
+                      </span>
+                      <span className={styles.backupMeta}>
+                        {formatBytes(
+                          backup.databaseSizeBytes + backup.resourcesSizeBytes,
+                        )}{" "}
+                        · v{backup.appVersion}
+                      </span>
+                      <span
+                        className={styles.statusBadge}
+                        data-status={backup.status}
+                        title={`数据库完整性：${backup.integrity || "未知"}`}
+                      >
+                        {backup.status === "verified"
+                          ? "✓ 完整"
+                          : backup.status === "warning"
+                            ? "⚠ 资源缺失"
+                            : "✗ 损坏"}
+                      </span>
+                    </div>
+                    <div className={styles.backupActions}>
+                      <button type="button" onClick={() => void checkBackup(backup)}>
+                        检查
+                      </button>
+                      <button
+                        type="button"
+                        disabled={restoringId !== null}
+                        onClick={() => setConfirmRestore(backup)}
+                      >
+                        恢复
+                      </button>
+                      <button
+                        type="button"
+                        className={styles.deleteAction}
+                        disabled={deletingId !== null}
+                        onClick={() => setConfirmDelete(backup)}
+                      >
+                        删除
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </section>
+
+        <section className={styles.section}>
           <h2 className={styles.sectionTitle}>注意事项</h2>
           <div className={styles.sectionBody}>
             <ol className={styles.notesList}>
@@ -441,6 +754,38 @@ export default function SettingsPage({ onBack }: SettingsPageProps) {
             GitHub 仓库
           </a>
         </p>
+
+        {confirmRestore !== null && (
+          <BackupConfirmDialog
+            title="恢复确认"
+            lines={[
+              `将用「${formatStamp(confirmRestore.createdAt)} · ${confirmRestore.kind === "auto" ? "自动" : confirmRestore.kind === "manual" ? "手动" : "恢复前"}」这份备份替换当前游戏库。`,
+              `该备份的应用版本 v${confirmRestore.appVersion}；若其结构较旧，恢复时会自动升级。`,
+              "有游戏正在计时会被拒绝恢复；界面设置（主题、通透、手柄、排序）不受影响。",
+              "不会影响任何原始游戏文件。",
+            ]}
+            confirmLabel="确认恢复"
+            danger
+            busy={restoringId !== null}
+            onConfirm={() => void runRestore(confirmRestore)}
+            onClose={() => setConfirmRestore(null)}
+          />
+        )}
+
+        {confirmDelete !== null && (
+          <BackupConfirmDialog
+            title="删除备份"
+            lines={[
+              `将永久删除「${formatStamp(confirmDelete.createdAt)}」这份备份，此操作不可撤销。`,
+              "如需保留，请先在备份目录中手动导出。",
+            ]}
+            confirmLabel="删除"
+            danger
+            busy={deletingId !== null}
+            onConfirm={() => void runDelete(confirmDelete)}
+            onClose={() => setConfirmDelete(null)}
+          />
+        )}
 
         {changelogOpen && (
           <ChangelogDialog onClose={() => setChangelogOpen(false)} />
