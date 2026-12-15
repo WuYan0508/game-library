@@ -929,24 +929,28 @@ mod tests {
         let game_b = db
             .with_conn(|conn| games::insert(conn, &sample("游戏乙", "C:////b.exe")))
             .expect("插入 b");
-        insert_raw(
-            &db.lock(),
-            "row-a",
-            &game_a.id,
-            "2026-12-01T10:00:00Z",
-            600,
-            "completed",
-            "app",
-        );
-        insert_raw(
-            &db.lock(),
-            "row-b",
-            &game_b.id,
-            "2026-12-01T11:00:00Z",
-            900,
-            "completed",
-            "app",
-        );
+        db.with_conn(|conn| {
+            insert_raw(
+                conn,
+                "row-a",
+                &game_a.id,
+                "2026-12-01T10:00:00Z",
+                600,
+                "completed",
+                "app",
+            );
+            insert_raw(
+                conn,
+                "row-b",
+                &game_b.id,
+                "2026-12-01T11:00:00Z",
+                900,
+                "completed",
+                "app",
+            );
+            Ok(())
+        })
+        .expect("插入失败");
 
         let page = db
             .with_conn(|conn| list_sessions(conn, StatsRange::All, Some(&game_a.id), None, 20, 480))

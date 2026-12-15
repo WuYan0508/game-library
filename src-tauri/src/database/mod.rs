@@ -22,10 +22,17 @@ use crate::error::{AppError, AppResult};
 const MIGRATION_0001: &str = include_str!("migrations/0001_init.sql");
 
 /// 数据库句柄。克隆成本低（内部为 `Arc`），可作为 Tauri managed state 注入。
+///
+/// 连接为 `Option<Connection>`：备份 / 恢复流程需要**关闭连接以释放文件句柄**
+/// （Windows 下被打开的文件不能替换），关闭态期间所有访问返回 `DatabaseError`，
+/// 不 panic。所有持有者共享同一个 `Arc`，关闭态自动传导（ADR：backup-restore-audit §3）。
 #[derive(Clone)]
 pub struct Db {
-    conn: Arc<Mutex<Connection>>,
+    conn: Arc<Mutex<Option<Connection>>>,
 }
+
+/// 关闭态期间的统一错误文案。
+const DB_CLOSED_MESSAGE: &str = "数据库正在备份或恢复中，请稍后重试";
 
 impl Db {
     /// 打开（或创建）数据库文件，配置连接参数并执行迁移。
@@ -47,13 +54,13 @@ impl Db {
 
     fn wrap(conn: Connection) -> Self {
         Self {
-            conn: Arc::new(Mutex::new(conn)),
+            conn: Arc::new(Mutex::new(Some(conn))),
         }
     }
 
     /// 取锁。锁被污染（此前有线程 panic）时不让整个应用跟着崩，
     /// 记录日志后继续使用底层连接。
-    fn lock(&self) -> MutexGuard<'_, Connection> {
+    fn lock(&self) -> MutexGuard<'_, Option<Connection>> {
         match self.conn.lock() {
             Ok(guard) => guard,
             Err(poisoned) => {
@@ -63,19 +70,49 @@ impl Db {
         }
     }
 
+    /// 取连接；关闭态返回 DatabaseError（不 panic）。
+    /// （`MutexGuard::map` 尚未稳定，直接在调用点 match 处理 Option。）
+
     /// 只读查询。
     pub fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> AppResult<T>) -> AppResult<T> {
-        let conn = self.lock();
-        f(&conn)
+        let guard = self.lock();
+        match guard.as_ref() {
+            Some(conn) => f(conn),
+            None => Err(AppError::database(DB_CLOSED_MESSAGE)),
+        }
     }
 
     /// 事务。结算类操作必须走这里，保证「写会话 + 累加时长」原子完成。
     pub fn with_tx<T>(&self, f: impl FnOnce(&Transaction<'_>) -> AppResult<T>) -> AppResult<T> {
-        let mut conn = self.lock();
+        let mut guard = self.lock();
+        let conn = guard
+            .as_mut()
+            .ok_or_else(|| AppError::database(DB_CLOSED_MESSAGE))?;
         let tx = conn.transaction().map_err(db_error("开启事务失败"))?;
         let value = f(&tx)?;
         tx.commit().map_err(db_error("提交事务失败"))?;
         Ok(value)
+    }
+
+    /// 关闭连接，释放数据库文件句柄（恢复流程：替换 `.db` 前必须调用）。
+    ///
+    /// 最后一个连接 drop 时 SQLite 自动 checkpoint 并清理 `-wal` / `-shm` 旁生文件。
+    /// 关闭期间所有 `with_conn` / `with_tx` 返回 `DatabaseError`。
+    pub fn close(&self) {
+        *self.lock() = None;
+        log::info!("数据库连接已关闭（备份或恢复流程）");
+    }
+
+    /// 重新打开数据库连接（恢复流程：放置好恢复内容后调用）。
+    ///
+    /// 走与 `open` 相同的完整流程（configure + 迁移），把备份库升级到最新 schema。
+    pub fn reopen(&self, path: &Path) -> AppResult<()> {
+        let mut conn = Connection::open(path).map_err(db_error("重新打开数据库失败"))?;
+        configure(&conn)?;
+        run_migrations(&mut conn)?;
+        *self.lock() = Some(conn);
+        log::info!("数据库连接已重新打开");
+        Ok(())
     }
 }
 
