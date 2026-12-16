@@ -373,13 +373,14 @@ pub fn export_library(
     db: &Db,
     data_dir: &Path,
     save_path: &Path,
+    overwrite: bool,
     app_version: &str,
     _schema_version: i64,
     app: Option<&tauri::AppHandle>,
 ) -> AppResult<ExportResult> {
     let _guard = acquire_export_lock()?;
 
-    if save_path.exists() {
+    if save_path.exists() && !overwrite {
         return Err(AppError::invalid_argument(
             "目标文件已存在，请更换文件名或先删除",
         ));
@@ -1527,7 +1528,8 @@ mod tests {
         add_session(&db, &game_a.id, 0, false); // 保持 running
 
         let save = base.join("out.gamelibrary");
-        let result = export_library(&db, &base, &save, "2.5.0", 3, None).expect("导出应成功");
+        let result =
+            export_library(&db, &base, &save, false, "2.5.0", 3, None).expect("导出应成功");
         assert_eq!(result.games, 2);
         assert_eq!(result.sessions, 3); // running 排除
         assert!(result.warnings.iter().any(|w| w.contains("i-ghost.ico")));
@@ -1567,8 +1569,8 @@ mod tests {
         assert!(exported_sessions.iter().all(|s| s.status != "running"));
 
         // 目标已存在 → 拒绝
-        let err =
-            export_library(&db, &base, &save, "2.5.0", 3, None).expect_err("目标已存在应拒绝");
+        let err = export_library(&db, &base, &save, false, "2.5.0", 3, None)
+            .expect_err("目标已存在应拒绝");
         assert!(err.message().contains("已存在"));
 
         let _ = std::fs::remove_dir_all(&base);
@@ -1618,7 +1620,7 @@ mod tests {
         add_session(&db, &_a, 600, true);
 
         let package = base.join("out.gamelibrary");
-        export_library(&db, &base, &package, "2.5.0", 3, None).expect("导出");
+        export_library(&db, &base, &package, false, "2.5.0", 3, None).expect("导出");
 
         let handle = inspect_import_package(&db, &package).expect("解析应成功");
         assert_eq!(handle.summary.games, 2);
@@ -1691,7 +1693,7 @@ mod tests {
             .with_conn(|conn| games::insert(conn, &sample("迁移游戏", "C:////old////gone.exe")))
             .expect("插入迁移游戏");
         let package = base.join("out.gamelibrary");
-        export_library(&db, &base, &package, "2.5.0", 3, None).expect("导出");
+        export_library(&db, &base, &package, false, "2.5.0", 3, None).expect("导出");
 
         // 目标机：本机只有「本机游戏」（真实存在的 exe，重定位目标）
         let real_exe = base.join("real.exe");
@@ -1752,7 +1754,7 @@ mod tests {
         add_session(&src_db, &src_game.id, 600, true);
 
         let package = base.join("out.gamelibrary");
-        export_library(&src_db, &base, &package, "2.5.0", 3, None).expect("导出");
+        export_library(&src_db, &base, &package, false, "2.5.0", 3, None).expect("导出");
 
         // 目标机：空库（文件库）
         let db_path = base.join(crate::DB_FILE_NAME);
@@ -1832,7 +1834,7 @@ mod tests {
             .expect("插入");
         add_session(&src_db, &src_game.id, 700, true);
         let package = base.join("out.gamelibrary");
-        export_library(&src_db, &base, &package, "2.5.0", 3, None).expect("导出");
+        export_library(&src_db, &base, &package, false, "2.5.0", 3, None).expect("导出");
 
         // 目标机：本机同名 key 的游戏（大小写不同的失效路径 → key 一致）+ 500s
         let db_path = base.join(crate::DB_FILE_NAME);
@@ -1898,7 +1900,7 @@ mod tests {
             .expect("插入");
         add_session(&src_db, &src_game.id, 600, true);
         let package = base.join("out.gamelibrary");
-        export_library(&src_db, &base, &package, "2.5.0", 3, None).expect("导出");
+        export_library(&src_db, &base, &package, false, "2.5.0", 3, None).expect("导出");
 
         let db_path = base.join(crate::DB_FILE_NAME);
         let local = Db::open(&db_path).expect("文件库");
@@ -1923,7 +1925,7 @@ mod tests {
 
         // 哈希不一致回滚：重新导出 + 解包后篡改 data/games.json（manifest 哈希不符）
         let package2 = base.join("out2.gamelibrary");
-        export_library(&src_db, &base, &package2, "2.5.0", 3, None).expect("导出");
+        export_library(&src_db, &base, &package2, false, "2.5.0", 3, None).expect("导出");
         let handle2 = inspect_import_package(&local, &package2).expect("解析");
         // 篡改任务目录中的 games.json（哈希将不匹配 manifest）
         with_tasks(|tasks| {

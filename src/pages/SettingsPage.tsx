@@ -21,6 +21,8 @@ import { toUserMessage } from "../services/errorMessages";
 import { pushToast } from "../services/toastStore";
 import { listen } from "@tauri-apps/api/event";
 import BackupConfirmDialog from "../components/BackupConfirmDialog";
+import ExportDialog from "../components/ExportDialog";
+import ImportDialog from "../components/ImportDialog";
 import type { BackupInfo, BackupSettings } from "../types/backup";
 import styles from "./SettingsPage.module.css";
 import ChangelogDialog from "../components/ChangelogDialog";
@@ -96,6 +98,8 @@ export default function SettingsPage({ onBack }: SettingsPageProps) {
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [confirmRestore, setConfirmRestore] = useState<BackupInfo | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<BackupInfo | null>(null);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
   const [changelogOpen, setChangelogOpen] = useState(false);
   const [reextracting, setReextracting] = useState(false);
   const [reextractResult, setReextractResult] = useState<string | null>(null);
@@ -593,6 +597,31 @@ export default function SettingsPage({ onBack }: SettingsPageProps) {
               </button>
             </div>
 
+            <div className={styles.settingRow}>
+              <div className={styles.settingText}>
+                <span className={styles.settingLabel}>导出 / 导入迁移包</span>
+                <span className={styles.settingDesc}>
+                  跨电脑迁移游戏库：导出为 .gamelibrary 文件，在目标电脑导入（可重定位游戏路径）
+                </span>
+              </div>
+              <div className={styles.keepRow}>
+                <button
+                  className={styles.keepOption}
+                  type="button"
+                  onClick={() => setExportOpen(true)}
+                >
+                  导出
+                </button>
+                <button
+                  className={styles.keepOption}
+                  type="button"
+                  onClick={() => setImportOpen(true)}
+                >
+                  导入
+                </button>
+              </div>
+            </div>
+
             <div className={styles.backupList}>
               {backups === null ? (
                 <p className={styles.backupEmpty}>加载中…</p>
@@ -786,6 +815,9 @@ export default function SettingsPage({ onBack }: SettingsPageProps) {
             onClose={() => setConfirmDelete(null)}
           />
         )}
+
+        {exportOpen && <ExportDialog onClose={() => setExportOpen(false)} />}
+        {importOpen && <ImportDialog onClose={() => setImportOpen(false)} />}
 
         {changelogOpen && (
           <ChangelogDialog onClose={() => setChangelogOpen(false)} />

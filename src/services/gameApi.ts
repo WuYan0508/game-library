@@ -24,6 +24,12 @@ import type {
 import type { AppError, AppDataPath, AppInfo } from "../types/system";
 import type { PlayStats, StatsRange } from "../types/stats";
 import type {
+  ExportResult,
+  ImportResultSummary,
+  ImportTaskHandle,
+  PreviewGame,
+} from "../types/backup";
+import type {
   BackupDetails,
   BackupInfo,
   BackupSettings,
@@ -187,6 +193,42 @@ export const gameApi = {
   /** 统计页主查询。 */
   getPlayStats(range: StatsRange): Promise<PlayStats> {
     return invoke<PlayStats>("get_play_stats", { range });
+  },
+
+  /** 导出游戏库为迁移包（overwrite 由系统保存对话框的覆盖确认决定）。 */
+  exportLibrary(savePath: string, overwrite: boolean): Promise<ExportResult> {
+    return invoke<ExportResult>("export_library", { savePath, overwrite });
+  },
+
+  /** 解析迁移包：安全解包 → 校验 → 路径状态 → 重复匹配（不写正式数据库）。 */
+  inspectImportPackage(path: string): Promise<ImportTaskHandle> {
+    return invoke<ImportTaskHandle>("inspect_import_package", { path });
+  },
+
+  /** 取消导入任务（清理临时目录）。 */
+  cancelLibraryImport(taskId: string): Promise<void> {
+    return invoke<void>("cancel_library_import", { taskId });
+  },
+
+  /** 单款重定位：以新路径更新任务内条目（不写正式数据库）。 */
+  relocateImportGame(
+    taskId: string,
+    entryId: string,
+    newPath: string,
+  ): Promise<PreviewGame> {
+    return invoke<PreviewGame>("relocate_import_game", {
+      taskId,
+      entryId,
+      newPath,
+    });
+  },
+
+  /** 提交导入：按决策写入正式数据库与资源。 */
+  commitLibraryImport(
+    taskId: string,
+    actions: Array<{ entryId: string; action: string; mergeTarget?: string | null }>,
+  ): Promise<ImportResultSummary> {
+    return invoke<ImportResultSummary>("commit_library_import", { taskId, actions });
   },
 
   /** 手动立即备份。 */

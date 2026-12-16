@@ -17,12 +17,14 @@ pub fn export_library(
     app: AppHandle,
     db: State<'_, Db>,
     save_path: String,
+    overwrite: Option<bool>,
 ) -> AppResult<export_import::ExportResult> {
     let data_dir = crate::commands::app_data_dir(&app)?;
     export_import::export_library(
         &db,
         &data_dir,
         std::path::Path::new(&save_path),
+        overwrite.unwrap_or(false),
         &app_version_of(&app),
         i64::from(crate::database::CURRENT_SCHEMA_VERSION),
         Some(&app),

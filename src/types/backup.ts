@@ -53,3 +53,74 @@ export interface RestoreResult {
   createdAt: string;
   gamesCount: number;
 }
+
+/** 导出结果摘要。 */
+export interface ExportResult {
+  games: number;
+  sessions: number;
+  assets: number;
+  warnings: string[];
+  sizeBytes: number;
+}
+
+/** 导出的游戏条目（包内 games.json）。 */
+export interface ExportedGame {
+  id: string;
+  name: string;
+  originalName: string;
+  sourceType: string;
+  sourcePath: string;
+  launchPath: string;
+  launchArgs: string;
+  workingDirectory: string | null;
+  coverFile: string | null;
+  iconFile: string | null;
+  coverSize: number | null;
+  coverSha256: string | null;
+  iconSize: number | null;
+  iconSha256: string | null;
+  isLauncher: boolean;
+  totalPlaySeconds: number;
+  lastPlayedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  sortOrder: number;
+  sessionsCount: number;
+}
+
+/** 包摘要。 */
+export interface PackageSummary {
+  formatVersion: number;
+  appVersion: string;
+  exportedAt: string;
+  games: number;
+  sessions: number;
+  assets: number;
+}
+
+/** 预览行。 */
+export interface PreviewGame {
+  entry: ExportedGame;
+  pathStatus: "matched" | "needs_relocation" | "unverified";
+  resolvedLaunchPath: string | null;
+  matchedLocalGameId: string | null;
+  sessionsCount: number;
+  totalPlaySeconds: number;
+  action: "new" | "merge" | "skip";
+}
+
+/** inspect 返回的任务句柄。 */
+export interface ImportTaskHandle {
+  taskId: string;
+  summary: PackageSummary;
+  games: PreviewGame[];
+}
+
+/** 导入结果摘要。 */
+export interface ImportResultSummary {
+  added: number;
+  merged: number;
+  skipped: number;
+  relocatedPending: number;
+  warnings: string[];
+}
