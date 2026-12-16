@@ -103,7 +103,7 @@ pub fn list_sessions(
             parsed,
             game_id.as_deref(),
             before.as_deref(),
-            limit.unwrap_or(20),
+            limit.unwrap_or(crate::database::sessions::LIST_LIMIT_DEFAULT as i32),
             tz,
         )
     })

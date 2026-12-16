@@ -22,7 +22,6 @@ use serde::Serialize;
 use crate::error::{AppError, AppResult};
 
 use super::games::now_utc;
-use super::models::PlaySession;
 use super::sessions::{self, STATUS_RUNNING};
 use super::stats::StatsRange;
 
@@ -32,8 +31,6 @@ const MANUAL_DURATION_MIN: i64 = 60;
 const MANUAL_DURATION_MAX: i64 = 86_400;
 /// 分页上限。
 const LIST_LIMIT_MAX: i64 = 100;
-/// 分页默认值。
-const LIST_LIMIT_DEFAULT: i64 = 20;
 /// 会话历史行（跨游戏时间线与单游戏明细共用，ADR-32）。
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -161,7 +158,7 @@ fn get_item(conn: &Connection, session_id: &str, tz: &FixedOffset) -> AppResult<
             },
         )
         .optional()
-        .map_err(|err| db_tx_error(err))?
+        .map_err(db_tx_error)?
         .ok_or_else(|| AppError::not_found("找不到该会话记录"))?;
     let (
         id,
@@ -191,8 +188,6 @@ fn get_item(conn: &Connection, session_id: &str, tz: &FixedOffset) -> AppResult<
     .ok_or_else(|| AppError::database("会话时间解析失败"))
 }
 
-/// 启用清理所需特权不在此模块；以下是查询与修正的核心实现。
-
 /// 时间线 / 单游戏明细共用的分页查询（ADR-26 / 28 / 29）。
 ///
 /// - `range`：区间起点粗筛（ADR-23 口径）；
@@ -221,9 +216,7 @@ pub fn list_sessions(
 
     let since_param = since.unwrap_or_default();
     let game_param = game_id.unwrap_or_default();
-    let (cursor_started, cursor_id) = cursor
-        .clone()
-        .map_or((String::new(), String::new()), |(a, b)| (a, b));
+    let (cursor_started, cursor_id) = cursor.clone().unwrap_or((String::new(), String::new()));
 
     let sql = "SELECT s.id, s.game_id, g.name, g.icon_path, g.cover_path, s.started_at, s.ended_at, \
                s.duration_seconds, s.status, s.origin \

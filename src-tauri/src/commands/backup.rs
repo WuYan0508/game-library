@@ -1,6 +1,5 @@
 //! 备份与恢复的 Tauri 命令（阶段 C 后端 + 阶段 D/E 扩展）。
 
-use serde::Serialize;
 use tauri::{AppHandle, State};
 
 use crate::backup;

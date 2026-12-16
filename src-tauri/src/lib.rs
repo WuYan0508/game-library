@@ -13,6 +13,7 @@ pub mod covers;
 pub mod database;
 pub mod discovery;
 pub mod error;
+pub mod export_import;
 pub mod importer;
 pub mod launcher;
 pub mod memclean;
@@ -206,6 +207,7 @@ pub fn run() {
             commands::backup::get_backup_settings,
             commands::backup::update_backup_settings,
             commands::backup::open_backup_dir,
+            commands::export::export_library,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

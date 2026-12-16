@@ -15,6 +15,7 @@ use crate::error::{AppError, AppResult};
 pub mod backup;
 pub mod covers;
 pub mod discovery;
+pub mod export;
 pub mod games;
 pub mod import;
 pub mod maintenance;

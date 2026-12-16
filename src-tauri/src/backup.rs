@@ -53,6 +53,8 @@ impl BackupKind {
         }
     }
 
+    /// 导入预览解析包内 kind 用（library-export-import 阶段 D 接入）。
+    #[allow(dead_code)]
     fn from_str(value: &str) -> Option<Self> {
         match value {
             "auto" => Some(Self::Auto),
@@ -376,7 +378,7 @@ fn create_backup_inner(
     kind: BackupKind,
     app_version: &str,
     schema_version: i64,
-    tz_offset_minutes: i32,
+    _tz_offset_minutes: i32,
     app: Option<&tauri::AppHandle>,
 ) -> AppResult<BackupInfo> {
     let now = Utc::now();
@@ -420,7 +422,7 @@ fn create_backup_inner(
 
         // 3) 资源复制（引用清单取自快照前的 DB；两者之间有新游戏导入时，
         //    新资源不在清单里 —— 下一次备份会补上，属可接受的最终一致）
-        let referenced = db.with_conn(|conn| games::all_asset_paths(conn))?;
+        let referenced = db.with_conn(games::all_asset_paths)?;
         let (assets, warnings) = copy_referenced_assets(&referenced, data_dir, &temp_dir)?;
 
         // 4) manifest（资源缺失 → verified = false，不可恢复，但 DB 仍被备份）
@@ -452,10 +454,10 @@ fn create_backup_inner(
 
         // 6) 更新「上次成功」+ 轮换（pre_restore 不参与轮换）
         update_last_success(data_dir, &created_at)?;
-        if kind != BackupKind::PreRestore {
-            if let Err(err) = apply_rotation(data_dir, kind) {
-                log::warn!("备份轮换失败（不影响本次备份）：{}", err.message());
-            }
+        if kind != BackupKind::PreRestore
+            && let Err(err) = apply_rotation(data_dir, kind)
+        {
+            log::warn!("备份轮换失败（不影响本次备份）：{}", err.message());
         }
 
         let info = read_backup_info(&final_dir, &entry_id)?;
@@ -583,10 +585,11 @@ pub fn list_backups(data_dir: &Path) -> AppResult<Vec<BackupInfo>> {
             }
             continue;
         }
-        if path.is_dir() && validate_backup_id(&name) {
-            if let Ok(info) = read_backup_info(&path, &name) {
-                infos.push(info);
-            }
+        if path.is_dir()
+            && validate_backup_id(&name)
+            && let Ok(info) = read_backup_info(&path, &name)
+        {
+            infos.push(info);
         }
     }
     infos.sort_by(|a, b| b.created_at.cmp(&a.created_at));
@@ -801,10 +804,10 @@ pub fn start_scheduler(app: tauri::AppHandle) {
 // ---------------------------------------------------------------------------
 
 fn emit_changed(app: Option<&tauri::AppHandle>) {
-    if let Some(app) = app {
-        if let Err(err) = app.emit("backup://changed", ()) {
-            log::warn!("发送备份变更事件失败：{err}");
-        }
+    if let Some(app) = app
+        && let Err(err) = app.emit("backup://changed", ())
+    {
+        log::warn!("发送备份变更事件失败：{err}");
     }
 }
 
@@ -1037,10 +1040,10 @@ pub fn restore_backup(
         // 5f) 清理暂存区
         let _ = std::fs::remove_dir_all(&staging);
         // 5g) 事件：前端全量重载 + 备份列表变化（新增了 pre_restore 备份）
-        if let Some(app) = app {
-            if let Err(err) = app.emit("data://restored", ()) {
-                log::warn!("发送恢复事件失败：{err}");
-            }
+        if let Some(app) = app
+            && let Err(err) = app.emit("data://restored", ())
+        {
+            log::warn!("发送恢复事件失败：{err}");
         }
         emit_changed(app);
         Ok(RestoreResult {
@@ -1461,7 +1464,8 @@ mod tests {
                 auto_enabled: true,
                 keep_count: 3,
             },
-        );
+        )
+        .expect("写入备份设置");
         for _ in 0..4 {
             create_backup(&db, &data_dir, BackupKind::Manual, "2.4.0", 3, 480, None)
                 .expect("再次备份");

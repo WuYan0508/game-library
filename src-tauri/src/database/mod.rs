@@ -72,7 +72,6 @@ impl Db {
 
     /// 取连接；关闭态返回 DatabaseError（不 panic）。
     /// （`MutexGuard::map` 尚未稳定，直接在调用点 match 处理 Option。）
-
     /// 只读查询。
     pub fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> AppResult<T>) -> AppResult<T> {
         let guard = self.lock();
