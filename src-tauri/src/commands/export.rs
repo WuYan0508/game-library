@@ -2,6 +2,7 @@
 
 use tauri::{AppHandle, State};
 
+use crate::commands::app_data_dir;
 use crate::database::Db;
 use crate::error::AppResult;
 use crate::export_import;
@@ -56,4 +57,34 @@ pub fn relocate_import_game(
 ) -> AppResult<export_import::PreviewGame> {
     let _ = app;
     export_import::relocate_import_game(&db, &task_id, &entry_id, &new_path)
+}
+
+/// 用户对单款游戏的导入决策（提交参数）。
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionChoiceDto {
+    pub entry_id: String,
+    pub action: String,
+    pub merge_target: Option<String>,
+}
+
+/// 提交导入：按决策写入正式数据库与资源（资源先行、失败回滚）。
+#[tauri::command]
+pub fn commit_library_import(
+    app: AppHandle,
+    db: State<'_, Db>,
+    task_id: String,
+    actions: Option<Vec<ActionChoiceDto>>,
+) -> AppResult<export_import::ImportResult> {
+    let data_dir = app_data_dir(&app)?;
+    let choices: Option<Vec<export_import::ActionChoice>> = actions.map(|list| {
+        list.into_iter()
+            .map(|choice| export_import::ActionChoice {
+                entry_id: choice.entry_id,
+                action: choice.action,
+                merge_target: choice.merge_target,
+            })
+            .collect()
+    });
+    export_import::commit_library_import(&db, &data_dir, &task_id, choices.as_deref(), Some(&app))
 }

@@ -211,6 +211,7 @@ pub fn run() {
             commands::export::inspect_import_package,
             commands::export::cancel_library_import,
             commands::export::relocate_import_game,
+            commands::export::commit_library_import,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

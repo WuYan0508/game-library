@@ -14,6 +14,7 @@ use chrono::{SecondsFormat, Utc};
 use rusqlite::params;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use tauri::Emitter;
 
 use crate::database::Db;
 use crate::database::games;
@@ -880,14 +881,11 @@ pub fn inspect_import_package(db: &Db, package_path: &Path) -> AppResult<ImportT
                 ("needs_relocation", None)
             };
             let key = games::normalize_launch_key(&game.launch_path, &game.launch_args);
-            let matched = if exists {
-                local_keys
-                    .iter()
-                    .find(|(_, k)| k.as_str() == key.as_str())
-                    .map(|(id, _)| id.clone())
-            } else {
-                None
-            };
+            // key 匹配与路径状态解耦：路径在本机失效时 key 仍稳定（回退机制），也可能匹配到本机游戏
+            let matched = local_keys
+                .iter()
+                .find(|(_, k)| k.as_str() == key.as_str())
+                .map(|(id, _)| id.clone());
             PreviewState {
                 entry_id: game.id.clone(),
                 path_status: status,
@@ -1059,6 +1057,384 @@ pub fn relocate_import_game(
             action: state.action.clone(),
         })
     })
+}
+
+// ---------------------------------------------------------------------------
+// 导入提交（阶段 E）：资源先行 → DB 单事务 → 资源原子提交 → 失败回滚
+// ---------------------------------------------------------------------------
+
+/// 用户对单款游戏的导入决策。
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionChoice {
+    pub entry_id: String,
+    /// new / merge / skip
+    pub action: String,
+    /// 合并目标（本机游戏 id）；缺省用预览中匹配到的本机游戏。
+    pub merge_target: Option<String>,
+}
+
+/// 导入结果摘要。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportResult {
+    pub added: usize,
+    pub merged: usize,
+    pub skipped: usize,
+    /// 需重新定位且已入库的游戏数（启动前需在详情页重定位）。
+    pub relocated_pending: usize,
+    pub warnings: Vec<String>,
+}
+
+static IMPORT_COMMIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 提交导入：按预览决策写入正式数据库与资源（设计契约 §5）。
+///
+/// 资源先行（暂存目录 + 新 UUID 文件名）→ DB 单事务（会话 id 重生成、进程字段占位、
+/// 涉及游戏事务内重算累计与最近游玩）→ 资源 rename 提交 → 失败回滚不留半成品。
+pub fn commit_library_import(
+    db: &Db,
+    data_dir: &Path,
+    task_id: &str,
+    actions: Option<&[ActionChoice]>,
+    app: Option<&tauri::AppHandle>,
+) -> AppResult<ImportResult> {
+    let _commit_guard = IMPORT_COMMIT_LOCK
+        .lock()
+        .map_err(|_| AppError::database("导入提交锁已被污染"))?;
+
+    // 取走任务（失败路径会放回，允许用户重试）
+    let mut task = with_tasks(|tasks| Ok(tasks.remove(task_id)))?
+        .ok_or_else(|| AppError::not_found("找不到该导入任务"))?;
+
+    // 提交前复核：manifest 格式 + data 文件哈希 + 重新解析 data JSON
+    // （不信任 inspect 与提交之间的窗口）
+    {
+        let manifest_raw =
+            std::fs::read_to_string(task.dir.join("manifest.json")).map_err(|err| {
+                AppError::invalid_argument("读取 manifest 失败").with_detail(err.to_string())
+            })?;
+        let manifest: ExportManifest = serde_json::from_str(&manifest_raw).map_err(|err| {
+            AppError::invalid_argument("manifest 格式异常").with_detail(err.to_string())
+        })?;
+        if manifest.format != EXPORT_FORMAT || manifest.format_version != EXPORT_FORMAT_VERSION {
+            return Err(AppError::invalid_argument(format!(
+                "迁移包格式不受支持（{} v{}）",
+                manifest.format, manifest.format_version
+            )));
+        }
+        for file_entry in &manifest.files {
+            let (size, sha) = sha256_of_file(&task.dir.join(&file_entry.path))?;
+            if size != file_entry.size || sha != file_entry.sha256 {
+                return Err(AppError::invalid_argument(format!(
+                    "迁移包文件校验失败：{}（可能已被改动）",
+                    file_entry.path
+                )));
+            }
+        }
+        let games_raw =
+            std::fs::read_to_string(task.dir.join("data").join("games.json")).map_err(|err| {
+                AppError::invalid_argument("读取 games.json 失败").with_detail(err.to_string())
+            })?;
+        task.games = serde_json::from_str(&games_raw).map_err(|err| {
+            AppError::invalid_argument("games.json 格式异常").with_detail(err.to_string())
+        })?;
+        let sessions_raw = std::fs::read_to_string(task.dir.join("data").join("sessions.json"))
+            .map_err(|err| {
+                AppError::invalid_argument("读取 sessions.json 失败").with_detail(err.to_string())
+            })?;
+        task.sessions = serde_json::from_str(&sessions_raw).map_err(|err| {
+            AppError::invalid_argument("sessions.json 格式异常").with_detail(err.to_string())
+        })?;
+    }
+
+    // 用户决策覆盖预览默认值
+    if let Some(choices) = actions {
+        for choice in choices {
+            if let Some(state) = task
+                .preview
+                .iter_mut()
+                .find(|state| state.entry_id == choice.entry_id)
+            {
+                state.action = choice.action.clone();
+                if choice.merge_target.is_some() {
+                    state.matched_local_game_id = choice.merge_target.clone();
+                }
+            }
+        }
+    }
+
+    let now = games::now_utc();
+    let tmp_resource_dir = data_dir.join(format!(".import-tmp-{}", sessions::new_id()));
+    let mut placed: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut added = 0usize;
+    let mut merged = 0usize;
+    let mut skipped = 0usize;
+    let mut relocated_pending = 0usize;
+    let mut affected_game_ids: Vec<String> = Vec::new();
+
+    let result = (|| -> AppResult<ImportResult> {
+        // 1) 资源先行：把将引用的资源复制到暂存目录（新 UUID 文件名）
+        std::fs::create_dir_all(&tmp_resource_dir).map_err(|err| {
+            AppError::database("创建资源暂存目录失败").with_detail(err.to_string())
+        })?;
+        // —— 资源暂存（逐游戏、逐字段）——
+        for state in &mut task.preview {
+            if state.action == "skip" {
+                continue;
+            }
+            let entry = task
+                .games
+                .iter_mut()
+                .find(|game| game.id == state.entry_id)
+                .expect("预览与条目一一对应");
+            // 克隆字段，循环内赋值新名后再写回（避免借用冲突）
+            let cover_file = entry.cover_file.clone();
+            let cover_sha = entry.cover_sha256.clone();
+            let icon_file = entry.icon_file.clone();
+            let icon_sha = entry.icon_sha256.clone();
+            let mut new_cover: Option<String> = None;
+            let mut new_icon: Option<String> = None;
+            for (kind, file, sha) in [
+                ("covers", cover_file, cover_sha),
+                ("icons", icon_file, icon_sha),
+            ] {
+                let Some(file_name) = file else { continue };
+                let source = task.dir.join("assets").join(kind).join(&file_name);
+                if !source.is_file() {
+                    warnings.push(format!(
+                        "资源缺失，游戏「{}」将以无{}状态导入",
+                        entry.name,
+                        if kind == "covers" { "封面" } else { "图标" }
+                    ));
+                    continue; // 该字段保持 None：DB 写入时不引用
+                }
+                // 哈希校验（导出端写了哈希则比对）
+                if let Some(expected) = sha {
+                    let (_, actual) = sha256_of_file(&source)?;
+                    if actual != *expected {
+                        return Err(AppError::invalid_argument(format!(
+                            "迁移包资源校验失败：{kind}/{file_name}"
+                        )));
+                    }
+                }
+                let extension = file_name
+                    .rsplit_once('.')
+                    .map(|(_, ext)| ext)
+                    .unwrap_or("png");
+                let new_name = format!("{}.{}", sessions::new_id(), extension);
+                let final_path = data_dir.join(kind).join(&new_name);
+                let temp_path = tmp_resource_dir.join(&new_name);
+                std::fs::create_dir_all(&tmp_resource_dir).map_err(|err| {
+                    AppError::database("创建暂存目录失败").with_detail(err.to_string())
+                })?;
+                std::fs::copy(&source, &temp_path).map_err(|err| {
+                    AppError::database("暂存资源失败").with_detail(format!("{}: {err}", file_name))
+                })?;
+                placed.push((temp_path, final_path));
+                if kind == "covers" {
+                    new_cover = Some(new_name);
+                } else {
+                    new_icon = Some(new_name);
+                }
+            }
+            // 写回新 UUID 文件名（DB 写入用）
+            entry.cover_file = new_cover;
+            entry.icon_file = new_icon;
+        }
+
+        // 2) DB 单事务：games + sessions + 涉及游戏重算
+        let mut new_game_ids: Vec<String> = Vec::new();
+        let mut session_rows: Vec<(String, String, ExportedSession)> = Vec::new(); // (session_new_id, target_game_id, session)
+
+        db.with_tx(|tx| {
+            for state in &task.preview {
+                let entry = match task.games.iter().find(|game| game.id == state.entry_id) {
+                    Some(entry) => entry,
+                    None => continue,
+                };
+                match state.action.as_str() {
+                    "skip" => {
+                        skipped += 1;
+                    }
+                    "merge" => {
+                        let target = state
+                            .matched_local_game_id
+                            .clone()
+                            .or({
+                                // 决策里指定了合并目标则已写入 matched —— 都没有则视为新增
+                                None
+                            })
+                            .ok_or_else(|| {
+                                AppError::invalid_argument(format!(
+                                    "游戏「{}」的合并目标缺失",
+                                    entry.name
+                                ))
+                            })?;
+                        merged += 1;
+                        if !affected_game_ids.contains(&target) {
+                            affected_game_ids.push(target.clone());
+                        }
+                        for session in &task.sessions {
+                            if session.game_id == entry.id {
+                                let new_sid = sessions::new_id();
+                                session_rows.push((new_sid, target.clone(), session.clone()));
+                            }
+                        }
+                    }
+                    _ => {
+                        // new：新 UUID id；cover_path / icon_path 指向暂存后提交的新文件
+                        let new_id = sessions::new_id();
+                        let launch_key =
+                            games::normalize_launch_key(&entry.launch_path, &entry.launch_args);
+                        let cover_path = entry
+                            .cover_file
+                            .as_ref()
+                            .map(|file| format!("covers/{file}"));
+                        let icon_path = entry
+                            .icon_file
+                            .as_ref()
+                            .map(|file| format!("icons/{file}"));
+                        tx.execute(
+                            "INSERT INTO games (id, name, original_name, source_type, source_path,                              launch_path, launch_args, working_directory, cover_path, icon_path,                              launch_path_key, is_launcher, total_play_seconds, last_played_at,                              created_at, updated_at, sort_order)                              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, ?13, ?14, ?15,                              (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM games))",
+                            params![
+                                new_id,
+                                entry.name,
+                                entry.original_name,
+                                entry.source_type,
+                                entry.source_path,
+                                entry.launch_path,
+                                entry.launch_args,
+                                entry.working_directory,
+                                cover_path,
+                                icon_path,
+                                launch_key,
+                                entry.is_launcher,
+                                entry.last_played_at,
+                                entry.created_at,
+                                now,
+                            ],
+                        )
+                        .map_err(|err| {
+                            AppError::database("写入导入游戏失败").with_detail(err.to_string())
+                        })?;
+                        added += 1;
+                        if !affected_game_ids.contains(&new_id) {
+                            affected_game_ids.push(new_id.clone());
+                        }
+                        new_game_ids.push(new_id.clone());
+                        for session in &task.sessions {
+                            if session.game_id == entry.id {
+                                let new_sid = sessions::new_id();
+                                session_rows.push((new_sid, new_id.clone(), session.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 会话批量写入（id 重生成、进程字段占位）
+            for (sid, target_game, session) in &session_rows {
+                tx.execute(
+                    "INSERT INTO play_sessions (id, game_id, started_at, ended_at, duration_seconds,                      tracked_seconds, last_heartbeat_at, status, process_id, process_start_identity,                      created_at, origin) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, 0, 'export', ?8, ?9)",
+                    params![
+                        sid,
+                        target_game,
+                        session.started_at,
+                        session.ended_at,
+                        session.duration_seconds,
+                        session.tracked_seconds,
+                        session.status,
+                        now,
+                        session.origin,
+                    ],
+                )
+                .map_err(|err| {
+                    AppError::database("写入导入会话失败").with_detail(err.to_string())
+                })?;
+            }
+
+            // 涉及游戏事务内重算：累计 = SUM(已结算会话)；最近游玩 = MAX(ended_at)
+            for game_id in &affected_game_ids {
+                tx.execute(
+                    "UPDATE games SET                      total_play_seconds = (SELECT COALESCE(SUM(duration_seconds), 0) FROM play_sessions                        WHERE game_id = games.id AND status != 'running'),                      last_played_at = (SELECT MAX(ended_at) FROM play_sessions                        WHERE game_id = games.id AND status != 'running')                      WHERE id = ?1",
+                    params![game_id],
+                )
+                .map_err(|err| AppError::database("重算累计时长失败").with_detail(err.to_string()))?;
+            }
+            Ok(())
+        })?;
+
+        // 3) 资源原子提交：暂存 → 正式目录（同卷 rename）
+        if let Err(commit_err) = (|| -> AppResult<()> {
+            for (temp_path, final_path) in &placed {
+                if let Some(parent) = final_path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|err| {
+                        AppError::database("创建资源目录失败").with_detail(err.to_string())
+                    })?;
+                }
+                std::fs::rename(temp_path, final_path).map_err(|err| {
+                    AppError::database("提交资源失败").with_detail(err.to_string())
+                })?;
+            }
+            Ok(())
+        })() {
+            // 资源提交失败：删除本次新增的游戏行（级联清会话）+ 清理已放置文件 + 暂存目录
+            let _ = db.with_tx(|tx| {
+                for new_id in &new_game_ids {
+                    let _ = tx.execute("DELETE FROM games WHERE id = ?1", params![new_id]);
+                }
+                Ok(())
+            });
+            for (_, final_path) in &placed {
+                let _ = std::fs::remove_file(final_path);
+            }
+            let _ = std::fs::remove_dir_all(&tmp_resource_dir);
+            // 任务放回，允许用户重试
+            with_tasks(|tasks| {
+                tasks.insert(task_id.to_string(), task);
+                Ok(())
+            })?;
+            return Err(commit_err);
+        }
+
+        // 4) 清理暂存目录与任务
+        let _ = std::fs::remove_dir_all(&tmp_resource_dir);
+        // 任务已消费（remove 时取出），不再放回
+
+        if let Some(app) = app
+            && let Err(err) = app.emit("data://restored", ())
+        {
+            log::warn!("发送导入事件失败：{err}");
+        }
+
+        relocated_pending = task
+            .preview
+            .iter()
+            .filter(|state| state.action != "skip" && state.path_status == "needs_relocation")
+            .count();
+
+        Ok(ImportResult {
+            added,
+            merged,
+            skipped,
+            relocated_pending,
+            warnings,
+        })
+    })();
+
+    if result.is_err() {
+        // 失败：任务已消费（不重试）—— 用户重新选择包即可重新 inspect；
+        // 清理暂存目录，不留半成品
+        let _ = std::fs::remove_dir_all(&tmp_resource_dir);
+        if let Some(app) = app
+            && let Err(err) = app.emit("backup://changed", ())
+        {
+            log::warn!("发送事件失败：{err}");
+        }
+    }
+    result
 }
 
 #[cfg(test)]
@@ -1347,6 +1723,231 @@ mod tests {
 
         // 清理任务
         cancel_library_import(&handle.task_id).expect("取消");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 提交：new —— 新 UUID id、资源新 UUID 落盘、会话 id 重生成与占位、累计重算、任务消费。
+    #[test]
+    fn commit_new_imports_everything() {
+        let base = std::env::temp_dir().join(format!("gamelibrary-commit-{}", sessions::new_id()));
+        std::fs::create_dir_all(base.join("covers")).expect("建 covers");
+
+        // 源机：1 游戏 + 封面 + 2 条会话（600×2）
+        let src_db = Db::open_in_memory().expect("内存库");
+        std::fs::write(base.join("covers").join("a.png"), b"cover-a-bytes").expect("写 a");
+        let src_game = src_db
+            .with_conn(|conn| games::insert(conn, &sample("迁移游戏", "C:////m.exe")))
+            .expect("插入");
+        src_db
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE games SET cover_path = 'covers/a.png' WHERE id = ?1",
+                    params![src_game.id],
+                )
+                .expect("绑定封面");
+                Ok(())
+            })
+            .expect("更新失败");
+        add_session(&src_db, &src_game.id, 600, true);
+        add_session(&src_db, &src_game.id, 600, true);
+
+        let package = base.join("out.gamelibrary");
+        export_library(&src_db, &base, &package, "2.5.0", 3, None).expect("导出");
+
+        // 目标机：空库（文件库）
+        let db_path = base.join(crate::DB_FILE_NAME);
+        let local = Db::open(&db_path).expect("文件库");
+
+        let handle = inspect_import_package(&local, &package).expect("解析");
+        assert_eq!(handle.games.len(), 1);
+
+        let result =
+            commit_library_import(&local, &base, &handle.task_id, None, None).expect("提交");
+        assert_eq!(result.added, 1);
+        assert_eq!(result.merged, 0);
+        assert_eq!(result.skipped, 0);
+
+        // 新 UUID id（≠ 源 id）
+        let (id, total, cover_path): (String, i64, Option<String>) = local
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT id, total_play_seconds, cover_path FROM games",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .map_err(|err| AppError::database("核验失败").with_detail(err.to_string()))
+            })
+            .expect("核验失败");
+        assert_ne!(id, src_game.id, "新增游戏用新 UUID");
+        assert_eq!(total, 1200); // 重算 = 600 × 2
+        let cover = cover_path.expect("封面路径");
+        assert!(cover.starts_with("covers/"));
+        let file_name = cover.strip_prefix("covers/").expect("文件名");
+        assert_ne!(file_name, "a.png", "落盘用新 UUID 文件名");
+        assert_eq!(
+            std::fs::read(base.join("covers").join(file_name)).expect("读落盘文件"),
+            b"cover-a-bytes"
+        );
+
+        // 会话：2 条、id 重生成、占位字段
+        let (count, identity): (i64, String) = local
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*), MIN(process_start_identity) FROM play_sessions",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(|err| AppError::database("核验失败").with_detail(err.to_string()))
+            })
+            .expect("核验失败");
+        assert_eq!(count, 2);
+        assert_eq!(identity, "export");
+
+        // 任务已消费：再次取消 → not found；暂存目录无残留
+        assert!(cancel_library_import(&handle.task_id).is_err());
+        let leftover = std::fs::read_dir(&base)
+            .expect("读目录")
+            .flatten()
+            .any(|e| {
+                e.file_name()
+                    .into_string()
+                    .unwrap_or_default()
+                    .starts_with(".import-tmp")
+            });
+        assert!(!leftover, "暂存目录应已清理");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 提交：merge —— 会话挂本机游戏、累计重算、本机字段不变。
+    #[test]
+    fn commit_merge_attaches_sessions() {
+        let base = std::env::temp_dir().join(format!("gamelibrary-merge-{}", sessions::new_id()));
+        std::fs::create_dir_all(&base).expect("建目录");
+
+        // 源机：1 游戏 + 1 条 700s
+        let src_db = Db::open_in_memory().expect("内存库");
+        let src_game = src_db
+            .with_conn(|conn| games::insert(conn, &sample("迁移游戏", "C:////same.exe")))
+            .expect("插入");
+        add_session(&src_db, &src_game.id, 700, true);
+        let package = base.join("out.gamelibrary");
+        export_library(&src_db, &base, &package, "2.5.0", 3, None).expect("导出");
+
+        // 目标机：本机同名 key 的游戏（大小写不同的失效路径 → key 一致）+ 500s
+        let db_path = base.join(crate::DB_FILE_NAME);
+        let local = Db::open(&db_path).expect("文件库");
+        let local_game = local
+            .with_conn(|conn| games::insert(conn, &sample("本机游戏", "C:////SAME.EXE")))
+            .expect("插入本机");
+        add_session(&local, &local_game.id, 500, true);
+
+        let handle = inspect_import_package(&local, &package).expect("解析");
+        assert_eq!(
+            handle.games[0].matched_local_game_id.as_deref(),
+            Some(local_game.id.as_str()),
+            "同 key 应匹配本机游戏"
+        );
+
+        // merge（显式决策；merge_target 缺省用匹配到的本机游戏）
+        let choices = vec![ActionChoice {
+            entry_id: handle.games[0].entry.id.clone(),
+            action: "merge".to_string(),
+            merge_target: None,
+        }];
+        let result = commit_library_import(&local, &base, &handle.task_id, Some(&choices), None)
+            .expect("提交");
+        assert_eq!(result.merged, 1);
+
+        // 本机字段不变（名称仍为本机值）；累计重算 = 500 + 700；会话 2 条
+        let (name, total): (String, i64) = local
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT name, total_play_seconds FROM games WHERE id = ?1",
+                    params![local_game.id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(|err| AppError::database("核验失败").with_detail(err.to_string()))
+            })
+            .expect("核验失败");
+        assert_eq!(name, "本机游戏");
+        assert_eq!(total, 1200);
+        let count: i64 = local
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM play_sessions WHERE game_id = ?1",
+                    params![local_game.id],
+                    |row| row.get(0),
+                )
+                .map_err(|err| AppError::database("核验失败").with_detail(err.to_string()))
+            })
+            .expect("核验失败");
+        assert_eq!(count, 2);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 提交：skip 与哈希不一致回滚 —— 数据不被触碰、任务消费、暂存清理。
+    #[test]
+    fn commit_skip_and_hash_rollback() {
+        let base = std::env::temp_dir().join(format!("gamelibrary-skip-{}", sessions::new_id()));
+        std::fs::create_dir_all(&base).expect("建目录");
+
+        let src_db = Db::open_in_memory().expect("内存库");
+        let src_game = src_db
+            .with_conn(|conn| games::insert(conn, &sample("迁移游戏", "C:////m.exe")))
+            .expect("插入");
+        add_session(&src_db, &src_game.id, 600, true);
+        let package = base.join("out.gamelibrary");
+        export_library(&src_db, &base, &package, "2.5.0", 3, None).expect("导出");
+
+        let db_path = base.join(crate::DB_FILE_NAME);
+        let local = Db::open(&db_path).expect("文件库");
+        let handle = inspect_import_package(&local, &package).expect("解析");
+
+        // skip：全跳过 → 库无变更
+        let choices = vec![ActionChoice {
+            entry_id: handle.games[0].entry.id.clone(),
+            action: "skip".to_string(),
+            merge_target: None,
+        }];
+        let result = commit_library_import(&local, &base, &handle.task_id, Some(&choices), None)
+            .expect("提交");
+        assert_eq!(result.skipped, 1);
+        let count: i64 = local
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM games", [], |row| row.get(0))
+                    .map_err(|err| AppError::database("核验失败").with_detail(err.to_string()))
+            })
+            .expect("核验失败");
+        assert_eq!(count, 0);
+
+        // 哈希不一致回滚：重新导出 + 解包后篡改 data/games.json（manifest 哈希不符）
+        let package2 = base.join("out2.gamelibrary");
+        export_library(&src_db, &base, &package2, "2.5.0", 3, None).expect("导出");
+        let handle2 = inspect_import_package(&local, &package2).expect("解析");
+        // 篡改任务目录中的 games.json（哈希将不匹配 manifest）
+        with_tasks(|tasks| {
+            let task = tasks.get(&handle2.task_id).expect("任务存在");
+            let path = task.dir.join("data").join("games.json");
+            std::fs::write(&path, b"tampered").expect("篡改");
+            Ok(())
+        })
+        .expect("篡改失败");
+        let err = commit_library_import(&local, &base, &handle2.task_id, None, None)
+            .expect_err("哈希不符应拒绝");
+        assert!(err.message().contains("校验失败"));
+        let count: i64 = local
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM games", [], |row| row.get(0))
+                    .map_err(|err| AppError::database("核验失败").with_detail(err.to_string()))
+            })
+            .expect("核验失败");
+        assert_eq!(count, 0, "回滚后无新增");
+        assert!(
+            cancel_library_import(&handle2.task_id).is_err(),
+            "任务已消费"
+        );
+
         let _ = std::fs::remove_dir_all(&base);
     }
 
