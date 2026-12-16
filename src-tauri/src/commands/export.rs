@@ -27,3 +27,33 @@ pub fn export_library(
         Some(&app),
     )
 }
+
+/// 解析迁移包：安全解包 → 校验 → 路径状态 → 重复匹配（不写正式数据库）。
+#[tauri::command]
+pub fn inspect_import_package(
+    app: AppHandle,
+    db: State<'_, Db>,
+    path: String,
+) -> AppResult<export_import::ImportTaskHandle> {
+    let _ = app;
+    export_import::inspect_import_package(&db, std::path::Path::new(&path))
+}
+
+/// 取消导入任务（清理临时目录）。
+#[tauri::command]
+pub fn cancel_library_import(task_id: String) -> AppResult<()> {
+    export_import::cancel_library_import(&task_id)
+}
+
+/// 单款重定位：以新路径更新任务内条目（不写正式数据库）。
+#[tauri::command]
+pub fn relocate_import_game(
+    app: AppHandle,
+    db: State<'_, Db>,
+    task_id: String,
+    entry_id: String,
+    new_path: String,
+) -> AppResult<export_import::PreviewGame> {
+    let _ = app;
+    export_import::relocate_import_game(&db, &task_id, &entry_id, &new_path)
+}

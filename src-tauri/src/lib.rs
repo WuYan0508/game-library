@@ -208,6 +208,9 @@ pub fn run() {
             commands::backup::update_backup_settings,
             commands::backup::open_backup_dir,
             commands::export::export_library,
+            commands::export::inspect_import_package,
+            commands::export::cancel_library_import,
+            commands::export::relocate_import_game,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -6,9 +6,9 @@
 //! - 资源：只打包引用清单 ∩ 实际存在的文件，缺失记入 warnings；
 //! - manifest：逐文件 SHA-256；打包后重开校验；失败清理临时目录。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chrono::{SecondsFormat, Utc};
 use rusqlite::params;
@@ -46,7 +46,7 @@ pub struct ExportResult {
 }
 
 /// 导出的游戏条目（`data/games.json`）。
-#[derive(Debug, Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportedGame {
     pub id: String,
@@ -76,7 +76,7 @@ pub struct ExportedGame {
 }
 
 /// 导出的会话条目（`data/sessions.json`）。
-#[derive(Debug, Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportedSession {
     pub id: String,
@@ -89,8 +89,8 @@ pub struct ExportedSession {
     pub origin: String,
 }
 
-/// manifest.json（导出侧写入）。
-#[derive(Debug, Serialize)]
+/// manifest.json（导出写入 / 导入读取）。
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ExportManifest {
     format: String,
@@ -102,7 +102,7 @@ struct ExportManifest {
     files: Vec<ExportFileEntry>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ExportContents {
     games: bool,
@@ -111,7 +111,7 @@ struct ExportContents {
     assets: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ExportCounts {
     games: usize,
@@ -119,7 +119,7 @@ struct ExportCounts {
     assets: usize,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ExportFileEntry {
     path: String,
@@ -567,6 +567,500 @@ fn verify_zip_against_manifest(package: &Path, manifest: &ExportManifest) -> App
     }
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// 导入：安全解包 / 校验 / 路径状态机 / 重复匹配（阶段 D，不写正式数据库）
+// ---------------------------------------------------------------------------
+
+/// ZIP 安全上限（阶段 B 定稿）。
+#[derive(Debug, Clone, Copy)]
+pub struct ZipLimits {
+    pub max_entries: usize,
+    pub max_file_size: u64,
+    pub max_total_size: u64,
+    pub max_ratio: u64,
+}
+
+impl Default for ZipLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: 512,
+            max_file_size: 256 * 1024 * 1024,
+            max_total_size: 1024 * 1024 * 1024,
+            max_ratio: 200,
+        }
+    }
+}
+
+/// 包内允许的条目名前缀 / 全名。
+fn is_allowed_entry_name(name: &str) -> bool {
+    if name == "manifest.json" || name == "data/games.json" || name == "data/sessions.json" {
+        return true;
+    }
+    // 资源：assets/covers|icons/<uuid>.<ext>
+    let Some(rest) = name.strip_prefix("assets/") else {
+        return false;
+    };
+    let Some((sub, file)) = rest.split_once('/') else {
+        return false;
+    };
+    if sub != "covers" && sub != "icons" {
+        return false;
+    }
+    // 文件名：单段、安全字符（应用落盘为 UUID 名；此处放宽为单段字母数字，仍无穿越风险）
+    let Some((stem, ext)) = file.rsplit_once('.') else {
+        return false;
+    };
+    let name_ok = !stem.is_empty()
+        && !stem.starts_with('.')
+        && stem
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "ico") && name_ok
+}
+
+/// 解包前安全预检：逐条目核对路径 / 重复 / 大小 / 压缩比 / 总量。
+fn preflight_zip(path: &Path, limits: &ZipLimits) -> AppResult<()> {
+    let file = std::fs::File::open(path)
+        .map_err(|err| AppError::invalid_argument("无法读取迁移包").with_detail(err.to_string()))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|err| {
+        AppError::invalid_argument("迁移包不是有效的 ZIP 容器").with_detail(err.to_string())
+    })?;
+
+    if archive.len() > limits.max_entries {
+        return Err(AppError::invalid_argument(format!(
+            "迁移包条目数超限（{} > {}）",
+            archive.len(),
+            limits.max_entries
+        )));
+    }
+
+    let mut seen: HashMap<String, ()> = HashMap::new();
+    let mut total = 0u64;
+    for i in 0..archive.len() {
+        let entry = archive.by_index_raw(i).map_err(|err| {
+            AppError::invalid_argument("迁移包条目损坏").with_detail(err.to_string())
+        })?;
+        let name = entry.name().to_string();
+
+        // 路径安全：拒绝绝对路径 / 盘符 / UNC / 反斜杠 / ..
+        if name.starts_with('/')
+            || name.contains('\\')
+            || name.contains("..")
+            || Path::new(&name).is_absolute()
+            || name.contains(':')
+        {
+            return Err(AppError::invalid_argument(format!(
+                "迁移包包含不安全的条目路径：{name}"
+            )));
+        }
+        // 允许清单（含 UUID 资源名规则）
+        if !is_allowed_entry_name(&name) {
+            return Err(AppError::invalid_argument(format!(
+                "迁移包包含清单之外的条目：{name}"
+            )));
+        }
+        // 重复条目（含大小写折叠冲突）
+        let folded = name.to_lowercase();
+        if seen.insert(folded, ()).is_some() {
+            return Err(AppError::invalid_argument(format!(
+                "迁移包包含重复条目：{name}"
+            )));
+        }
+
+        // 大小 / 压缩比
+        let size = entry.size();
+        if size > limits.max_file_size {
+            return Err(AppError::invalid_argument(format!(
+                "条目过大：{name}（{size} 字节）"
+            )));
+        }
+        total += size;
+        if total > limits.max_total_size {
+            return Err(AppError::invalid_argument("迁移包总解压大小超限"));
+        }
+        let compressed = entry.compressed_size();
+        if compressed > 0 && size / compressed.max(1) > limits.max_ratio {
+            return Err(AppError::invalid_argument(format!(
+                "条目压缩比超限（疑似压缩炸弹）：{name}"
+            )));
+        }
+    }
+
+    if !seen.contains_key("manifest.json") {
+        return Err(AppError::invalid_argument("迁移包缺少 manifest.json"));
+    }
+    Ok(())
+}
+
+/// 导入任务（进程内）。manifest 与 sessions 保留在任务中，
+/// 供阶段 E 的 commit（重算累计与放置内容）使用。
+#[allow(dead_code)]
+struct ImportTask {
+    dir: PathBuf,
+    manifest: ExportManifest,
+    games: Vec<ExportedGame>,
+    sessions: Vec<ExportedSession>,
+    preview: Vec<PreviewState>,
+}
+
+/// 预览行的可变状态。
+struct PreviewState {
+    entry_id: String,
+    path_status: &'static str,
+    resolved_launch_path: Option<String>,
+    matched_local_game_id: Option<String>,
+    action: String,
+}
+
+static IMPORT_TASKS: std::sync::Mutex<Option<HashMap<String, ImportTask>>> =
+    std::sync::Mutex::new(None);
+
+fn with_tasks<T>(f: impl FnOnce(&mut HashMap<String, ImportTask>) -> AppResult<T>) -> AppResult<T> {
+    let mut guard = IMPORT_TASKS
+        .lock()
+        .map_err(|_| AppError::database("导入任务表已被污染"))?;
+    if guard.is_none() {
+        *guard = Some(HashMap::new());
+    }
+    f(guard.as_mut().expect("任务表已初始化"))
+}
+
+/// 包摘要 + 预览行（inspect 返回）。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackageSummary {
+    pub format_version: i64,
+    pub app_version: String,
+    pub exported_at: String,
+    pub games: usize,
+    pub sessions: usize,
+    pub assets: usize,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewGame {
+    pub entry: ExportedGame,
+    /// matched / needs_relocation / unverified
+    pub path_status: String,
+    pub resolved_launch_path: Option<String>,
+    pub matched_local_game_id: Option<String>,
+    pub sessions_count: i64,
+    pub total_play_seconds: i64,
+    /// new / merge / skip（默认 new）
+    pub action: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportTaskHandle {
+    pub task_id: String,
+    pub summary: PackageSummary,
+    pub games: Vec<PreviewGame>,
+}
+
+/// 解析迁移包：安全解包 → 校验 → 路径状态 → 重复匹配（不写正式数据库）。
+pub fn inspect_import_package(db: &Db, package_path: &Path) -> AppResult<ImportTaskHandle> {
+    let limits = ZipLimits::default();
+    preflight_zip(package_path, &limits)?;
+
+    let task_id = sessions::new_id();
+    let dir = std::env::temp_dir().join(format!("gamelibrary-import-{task_id}"));
+    std::fs::create_dir_all(&dir)
+        .map_err(|err| AppError::database("创建解包目录失败").with_detail(err.to_string()))?;
+
+    let unpack_result =
+        (|| -> AppResult<(ExportManifest, Vec<ExportedGame>, Vec<ExportedSession>)> {
+            let file = std::fs::File::open(package_path).map_err(|err| {
+                AppError::invalid_argument("无法读取迁移包").with_detail(err.to_string())
+            })?;
+            let mut archive = zip::ZipArchive::new(file).map_err(|err| {
+                AppError::invalid_argument("迁移包不是有效的 ZIP 容器").with_detail(err.to_string())
+            })?;
+
+            // 受控解包（只解允许的条目；再走一次大小核对，防 TOCTOU）
+            for i in 0..archive.len() {
+                let mut entry = archive.by_index(i).map_err(|err| {
+                    AppError::invalid_argument("迁移包条目损坏").with_detail(err.to_string())
+                })?;
+                let name = entry.name().to_string();
+                if !is_allowed_entry_name(&name) {
+                    continue;
+                }
+                if entry.size() > limits.max_file_size {
+                    return Err(AppError::invalid_argument(format!("条目过大：{name}")));
+                }
+                let target = dir.join(&name);
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent).map_err(|err| {
+                        AppError::database("创建解包目录失败").with_detail(err.to_string())
+                    })?;
+                }
+                let mut out = std::fs::File::create(&target).map_err(|err| {
+                    AppError::database("写入解包文件失败").with_detail(err.to_string())
+                })?;
+                std::io::copy(&mut entry, &mut out)
+                    .map_err(|err| AppError::database("解包失败").with_detail(err.to_string()))?;
+            }
+
+            // manifest
+            let manifest_path = dir.join("manifest.json");
+            let raw = std::fs::read_to_string(&manifest_path)
+                .map_err(|_| AppError::invalid_argument("迁移包缺少 manifest.json"))?;
+            let manifest: ExportManifest = serde_json::from_str(&raw).map_err(|err| {
+                AppError::invalid_argument("manifest 格式异常").with_detail(err.to_string())
+            })?;
+            if manifest.format != EXPORT_FORMAT || manifest.format_version != EXPORT_FORMAT_VERSION
+            {
+                return Err(AppError::invalid_argument(format!(
+                    "迁移包格式不受支持（{} v{}）",
+                    manifest.format, manifest.format_version
+                )));
+            }
+
+            // data 文件哈希校验
+            for file_entry in &manifest.files {
+                let path = dir.join(&file_entry.path);
+                let (size, sha) = sha256_of_file(&path)?;
+                if size != file_entry.size || sha != file_entry.sha256 {
+                    return Err(AppError::invalid_argument(format!(
+                        "文件校验失败：{}",
+                        file_entry.path
+                    )));
+                }
+            }
+
+            // data JSON
+            let games_raw = std::fs::read_to_string(dir.join("data").join("games.json"))
+                .map_err(|_| AppError::invalid_argument("迁移包缺少 games.json"))?;
+            let games: Vec<ExportedGame> = serde_json::from_str(&games_raw).map_err(|err| {
+                AppError::invalid_argument("games.json 格式异常").with_detail(err.to_string())
+            })?;
+            let sessions_raw = std::fs::read_to_string(dir.join("data").join("sessions.json"))
+                .map_err(|_| AppError::invalid_argument("迁移包缺少 sessions.json"))?;
+            let sessions: Vec<ExportedSession> =
+                serde_json::from_str(&sessions_raw).map_err(|err| {
+                    AppError::invalid_argument("sessions.json 格式异常")
+                        .with_detail(err.to_string())
+                })?;
+
+            Ok((manifest, games, sessions))
+        })();
+
+    let (manifest, games, sessions) = match unpack_result {
+        Ok(value) => value,
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(err);
+        }
+    };
+
+    // 本机 key 表（重复匹配用）
+    let local_keys: HashMap<String, String> = db.with_conn(|conn| {
+        let mut stmt = conn
+            .prepare("SELECT id, launch_path_key FROM games")
+            .map_err(|err| AppError::database("读取本机去重键失败").with_detail(err.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|err| AppError::database("读取本机去重键失败").with_detail(err.to_string()))?;
+        Ok(rows.flatten().collect())
+    })?;
+
+    // 路径状态机 + 重复匹配
+    let preview: Vec<PreviewState> = games
+        .iter()
+        .map(|game| {
+            let exists = Path::new(&game.launch_path).is_file();
+            let (status, resolved) = if exists {
+                ("matched", Some(game.launch_path.clone()))
+            } else {
+                ("needs_relocation", None)
+            };
+            let key = games::normalize_launch_key(&game.launch_path, &game.launch_args);
+            let matched = if exists {
+                local_keys
+                    .iter()
+                    .find(|(_, k)| k.as_str() == key.as_str())
+                    .map(|(id, _)| id.clone())
+            } else {
+                None
+            };
+            PreviewState {
+                entry_id: game.id.clone(),
+                path_status: status,
+                resolved_launch_path: resolved,
+                matched_local_game_id: matched,
+                action: "new".to_string(),
+            }
+        })
+        .collect();
+
+    let summary = PackageSummary {
+        format_version: manifest.format_version,
+        app_version: manifest.app_version.clone(),
+        exported_at: manifest.exported_at.clone(),
+        games: games.len(),
+        sessions: sessions.len(),
+        assets: manifest.counts.assets,
+    };
+
+    let handle_games: Vec<PreviewGame> = games
+        .iter()
+        .zip(preview.iter())
+        .map(|(game, state)| PreviewGame {
+            entry: game.clone(),
+            path_status: state.path_status.to_string(),
+            resolved_launch_path: state.resolved_launch_path.clone(),
+            matched_local_game_id: state.matched_local_game_id.clone(),
+            sessions_count: game.sessions_count,
+            total_play_seconds: game.total_play_seconds,
+            action: state.action.clone(),
+        })
+        .collect();
+
+    with_tasks(|tasks| {
+        tasks.insert(
+            task_id.clone(),
+            ImportTask {
+                dir,
+                manifest,
+                games,
+                sessions,
+                preview,
+            },
+        );
+        Ok(())
+    })?;
+
+    Ok(ImportTaskHandle {
+        task_id,
+        summary,
+        games: handle_games,
+    })
+}
+
+/// 取消导入任务：清理临时目录与任务记录（无正式数据残留）。
+pub fn cancel_library_import(task_id: &str) -> AppResult<()> {
+    with_tasks(|tasks| {
+        if let Some(task) = tasks.remove(task_id) {
+            let _ = std::fs::remove_dir_all(&task.dir);
+            Ok(())
+        } else {
+            Err(AppError::not_found("找不到该导入任务"))
+        }
+    })
+}
+
+/// 单款重定位：以新路径更新任务内条目（不写正式数据库）。
+/// 返回更新后的预览行。
+pub fn relocate_import_game(
+    db: &Db,
+    task_id: &str,
+    entry_id: &str,
+    new_path: &str,
+) -> AppResult<PreviewGame> {
+    let path = Path::new(new_path);
+    if !path.is_file() {
+        return Err(AppError::invalid_argument("所选文件不存在"));
+    }
+
+    with_tasks(|tasks| {
+        let task = tasks
+            .get_mut(task_id)
+            .ok_or_else(|| AppError::not_found("找不到该导入任务"))?;
+
+        let entry = task
+            .games
+            .iter_mut()
+            .find(|game| game.id == entry_id)
+            .ok_or_else(|| AppError::not_found("找不到该游戏条目"))?;
+
+        let extension = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.to_lowercase());
+        let source_type = if extension.as_deref() == Some("lnk") {
+            "shortcut"
+        } else {
+            "exe"
+        };
+        entry.launch_path = new_path.to_string();
+        entry.source_path = new_path.to_string();
+        entry.source_type = source_type.to_string();
+        entry.working_directory = if source_type == "exe" {
+            path.parent().map(|p| p.to_string_lossy().into_owned())
+        } else {
+            None // .lnk 的工作目录由启动解析推导
+        };
+
+        // 状态机 + 重算 key + 重复匹配（实时查询本机 key）
+        let exists = path.is_file();
+        let key = games::normalize_launch_key(new_path, &entry.launch_args);
+        let local_keys: HashMap<String, String> = db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT id, launch_path_key FROM games")
+                .map_err(|err| {
+                    AppError::database("读取本机去重键失败").with_detail(err.to_string())
+                })?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|err| {
+                    AppError::database("读取本机去重键失败").with_detail(err.to_string())
+                })?;
+            Ok(rows.flatten().collect())
+        })?;
+        let matched = if exists {
+            local_keys
+                .iter()
+                .find(|(_, stored_key)| stored_key.as_str() == key.as_str())
+                .map(|(id, _)| id.clone())
+        } else {
+            None
+        };
+
+        // 更新对应预览状态
+        let state = task
+            .preview
+            .iter_mut()
+            .find(|state| state.entry_id == entry_id)
+            .expect("预览状态与条目一一对应");
+        state.path_status = if exists { "matched" } else { "unverified" };
+        state.resolved_launch_path = Some(new_path.to_string());
+        state.matched_local_game_id = matched.clone();
+        state.action = if matched.is_some() {
+            "merge".to_string()
+        } else {
+            state.action.clone()
+        };
+
+        // 组装返回
+        let game = task
+            .games
+            .iter()
+            .find(|game| game.id == entry_id)
+            .expect("条目");
+        let state = task
+            .preview
+            .iter()
+            .find(|state| state.entry_id == entry_id)
+            .expect("状态");
+        Ok(PreviewGame {
+            entry: game.clone(),
+            path_status: state.path_status.to_string(),
+            resolved_launch_path: state.resolved_launch_path.clone(),
+            matched_local_game_id: state.matched_local_game_id.clone(),
+            sessions_count: game.sessions_count,
+            total_play_seconds: game.total_play_seconds,
+            action: state.action.clone(),
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -701,6 +1195,158 @@ mod tests {
             export_library(&db, &base, &save, "2.5.0", 3, None).expect_err("目标已存在应拒绝");
         assert!(err.message().contains("已存在"));
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 构造原始 ZIP（测试恶意包用）。
+    fn write_raw_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        let file = std::fs::File::create(path).expect("创建 zip");
+        let mut writer = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, data) in entries {
+            writer.start_file(*name, options).expect("写条目");
+            writer.write_all(data).expect("写数据");
+        }
+        writer.finish().expect("完成 zip");
+    }
+
+    fn seed_two_games(db: &Db, base: &Path) -> (String, String) {
+        std::fs::create_dir_all(base.join("covers")).expect("建 covers");
+        std::fs::write(base.join("covers").join("a.png"), b"cover-a").expect("写 a");
+        let game_a = db
+            .with_conn(|conn| games::insert(conn, &sample("游戏甲", "C:////a.exe")))
+            .expect("插入甲");
+        let game_b = db
+            .with_conn(|conn| games::insert(conn, &sample("游戏乙", "C:////b.exe")))
+            .expect("插入乙");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE games SET cover_path = 'covers/a.png' WHERE id = ?1",
+                params![game_a.id],
+            )
+            .expect("绑定 a");
+            Ok(())
+        })
+        .expect("更新失败");
+        (game_a.id, game_b.id)
+    }
+
+    /// 解析回环：导出的包 → inspect → 预览正确 → cancel 清理临时目录。
+    #[test]
+    fn inspect_round_trip_and_cancel() {
+        let base = std::env::temp_dir().join(format!("gamelibrary-inspect-{}", sessions::new_id()));
+        std::fs::create_dir_all(&base).expect("建目录");
+        let db = Db::open_in_memory().expect("内存库");
+        let (_a, _b) = seed_two_games(&db, &base);
+        add_session(&db, &_a, 600, true);
+
+        let package = base.join("out.gamelibrary");
+        export_library(&db, &base, &package, "2.5.0", 3, None).expect("导出");
+
+        let handle = inspect_import_package(&db, &package).expect("解析应成功");
+        assert_eq!(handle.summary.games, 2);
+        assert_eq!(handle.summary.sessions, 1);
+        assert_eq!(handle.games.len(), 2);
+        // 源路径（C://a.exe / C://b.exe）在本机不存在 → needs_relocation
+        assert!(
+            handle
+                .games
+                .iter()
+                .all(|preview| preview.path_status == "needs_relocation")
+        );
+        assert!(handle.games.iter().all(|preview| preview.action == "new"));
+
+        // cancel：临时目录清理 + 任务表移除
+        let task = with_tasks(|tasks| {
+            Ok(tasks
+                .get(&handle.task_id)
+                .map(|task| task.dir.clone())
+                .expect("任务存在"))
+        })
+        .expect("读任务");
+        assert!(task.is_dir());
+        cancel_library_import(&handle.task_id).expect("取消应成功");
+        assert!(!task.exists(), "临时目录应已清理");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 恶意包：路径穿越 / 重复条目 / 缺 manifest / 清单外条目 —— 全部拒绝。
+    #[test]
+    fn inspect_rejects_malicious_packages() {
+        let base = std::env::temp_dir().join(format!("gamelibrary-evil-{}", sessions::new_id()));
+        std::fs::create_dir_all(&base).expect("建目录");
+        let db = Db::open_in_memory().expect("内存库");
+
+        let traversal = base.join("traversal.gamelibrary");
+        write_raw_zip(&traversal, &[("data/../evil.json", b"{}")]);
+        let err = inspect_import_package(&db, &traversal).expect_err("穿越应拒绝");
+        assert!(err.message().contains("不安全"));
+
+        // 重复条目：zip 4.6.1 写入端即拒绝重复文件名，无法用 ZipWriter 构造；
+        // 防御性校验保留在 preflight_zip（外部工具构造的包仍会被拦截）。
+
+        let no_manifest = base.join("no-manifest.gamelibrary");
+        write_raw_zip(&no_manifest, &[("data/games.json", b"[]")]);
+        let err = inspect_import_package(&db, &no_manifest).expect_err("缺 manifest 应拒绝");
+        assert!(err.message().contains("manifest.json"));
+
+        let disallowed = base.join("disallowed.gamelibrary");
+        write_raw_zip(
+            &disallowed,
+            &[("manifest.json", b"{}"), ("evil.exe", b"MZ")],
+        );
+        let err = inspect_import_package(&db, &disallowed).expect_err("清单外条目应拒绝");
+        assert!(err.message().contains("清单之外"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 重定位：新路径存在 → matched；与本机 key 匹配 → 自动 merge + matched_local。
+    #[test]
+    fn relocate_matches_local_game() {
+        let base =
+            std::env::temp_dir().join(format!("gamelibrary-relocate-{}", sessions::new_id()));
+        std::fs::create_dir_all(&base).expect("建目录");
+
+        // 源机：只有「迁移游戏」（launch_path 是失效路径）
+        let db = Db::open_in_memory().expect("内存库");
+        let _game = db
+            .with_conn(|conn| games::insert(conn, &sample("迁移游戏", "C:////old////gone.exe")))
+            .expect("插入迁移游戏");
+        let package = base.join("out.gamelibrary");
+        export_library(&db, &base, &package, "2.5.0", 3, None).expect("导出");
+
+        // 目标机：本机只有「本机游戏」（真实存在的 exe，重定位目标）
+        let real_exe = base.join("real.exe");
+        std::fs::write(&real_exe, b"fake-exe").expect("写 exe");
+        let local = db
+            .with_conn(|conn| {
+                games::insert(conn, &sample("本机游戏", real_exe.to_str().expect("路径")))
+            })
+            .expect("插入本机游戏");
+
+        let handle = inspect_import_package(&db, &package).expect("解析");
+        assert_eq!(handle.games.len(), 1);
+        assert_eq!(handle.games[0].path_status, "needs_relocation");
+
+        // 重定位到真实 exe → matched，且与本机游戏 key 匹配 → merge + matched_local
+        let updated = relocate_import_game(
+            &db,
+            &handle.task_id,
+            &handle.games[0].entry.id,
+            real_exe.to_str().expect("路径"),
+        )
+        .expect("重定位应成功");
+        assert_eq!(updated.path_status, "matched");
+        assert_eq!(
+            updated.matched_local_game_id.as_deref(),
+            Some(local.id.as_str())
+        );
+        assert_eq!(updated.action, "merge"); // 自动建议合并（用户仍可改）
+
+        // 清理任务
+        cancel_library_import(&handle.task_id).expect("取消");
         let _ = std::fs::remove_dir_all(&base);
     }
 
